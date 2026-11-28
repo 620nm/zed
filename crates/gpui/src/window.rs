@@ -1823,6 +1823,7 @@ impl Window {
                     })
                 },
             });
+            platform_window.a11y_update_window_bounds();
 
             // A11y can be activated at any time, and so we cannot compute a
             // correct `TreeUpdate` on-demand. When this happens, we return a
@@ -3181,6 +3182,7 @@ impl Window {
         }
         self.viewport_size = self.platform_window.content_size();
         self.last_window_bounds = self.platform_window.window_bounds();
+        self.platform_window.a11y_update_window_bounds();
         cx.sync_window_update_entry(self);
         self.mouse_position = self.platform_window.mouse_position();
 
@@ -9222,6 +9224,19 @@ mod tests {
             .update(cx, |_, window, _| window.bounds().size)
             .unwrap();
         assert_eq!(opened_size, new_size);
+    }
+
+    #[gpui::test]
+    fn test_bounds_changes_update_a11y_window_bounds(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let mut platform_window = cx.test_window(window.into());
+        assert_eq!(platform_window.a11y_window_bounds_updates(), 1);
+
+        platform_window.simulate_resize(size(px(400.), px(300.)));
+        assert_eq!(platform_window.a11y_window_bounds_updates(), 2);
+
+        platform_window.simulate_scale_factor_change(2.);
+        assert_eq!(platform_window.a11y_window_bounds_updates(), 3);
     }
 
     #[gpui::test]

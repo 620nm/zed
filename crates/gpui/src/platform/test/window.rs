@@ -49,6 +49,7 @@ pub(crate) struct TestWindowState {
     insets_callback: Option<Box<dyn FnMut(WindowInsets)>>,
     virtual_keyboard_requests: usize,
     virtual_keyboard_dismissals: usize,
+    a11y_window_bounds_updates: usize,
     moved_callback: Option<Box<dyn FnMut()>>,
     display_changed_callback: Option<Box<dyn FnMut()>>,
     appearance_change_callback: Option<Box<dyn FnMut()>>,
@@ -125,6 +126,7 @@ impl TestWindow {
             insets_callback: None,
             virtual_keyboard_requests: 0,
             virtual_keyboard_dismissals: 0,
+            a11y_window_bounds_updates: 0,
             moved_callback: None,
             display_changed_callback: None,
             appearance_change_callback: None,
@@ -234,6 +236,11 @@ impl TestWindow {
 
     pub fn virtual_keyboard_dismissals(&self) -> usize {
         self.0.lock().virtual_keyboard_dismissals
+    }
+
+    /// How many times the window has told its accessibility adapter about new window bounds.
+    pub fn a11y_window_bounds_updates(&self) -> usize {
+        self.0.lock().a11y_window_bounds_updates
     }
 
     /// Every [`TextInputConfiguration`] forwarded to this window, in order.
@@ -734,6 +741,10 @@ impl PlatformWindow for TestWindow {
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None
+    }
+
+    fn a11y_update_window_bounds(&self) {
+        self.0.lock().a11y_window_bounds_updates += 1;
     }
 
     fn window_decorations(&self) -> Decorations {
