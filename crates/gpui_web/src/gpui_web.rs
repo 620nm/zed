@@ -8,6 +8,10 @@ pub mod canvas_fallback;
 pub use canvas_fallback::CanvasFontFallback;
 
 #[cfg(target_family = "wasm")]
+mod a11y;
+#[cfg(any(target_family = "wasm", test))]
+mod a11y_tree;
+#[cfg(target_family = "wasm")]
 mod canvas_text;
 #[cfg(target_family = "wasm")]
 mod dispatcher;

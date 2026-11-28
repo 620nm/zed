@@ -1,3 +1,4 @@
+use crate::a11y::WebA11y;
 use crate::display::WebDisplay;
 use crate::events::{
     ClickState, EventListenerHandle, TouchIds, WebEventListeners, is_mac_platform,
@@ -99,6 +100,7 @@ pub struct WebWindow {
     display: Rc<dyn PlatformDisplay>,
     lifecycle: Rc<Cell<WebWindowLifecycle>>,
     active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
+    a11y: RefCell<Option<Rc<WebA11y>>>,
     _raf_closure: Closure<dyn FnMut()>,
     _resize_observer: Option<web_sys::ResizeObserver>,
     _resize_observer_closure: Closure<dyn FnMut(js_sys::Array)>,
@@ -273,6 +275,7 @@ impl WebWindow {
             display,
             lifecycle,
             active_window,
+            a11y: RefCell::new(None),
             _raf_closure: raf_closure,
             _resize_observer: resize_observer,
             _resize_observer_closure: resize_observer_closure,
@@ -1090,4 +1093,17 @@ impl PlatformWindow for WebWindow {
     }
 
     fn set_client_inset(&self, _inset: Pixels) {}
+
+    fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+        match WebA11y::new(&self.inner, callbacks) {
+            Ok(a11y) => *self.a11y.borrow_mut() = Some(a11y),
+            Err(error) => log::error!("Failed to initialize accessibility: {error:#}"),
+        }
+    }
+
+    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        if let Some(a11y) = self.a11y.borrow().as_ref() {
+            a11y.update(tree_update, &self.inner);
+        }
+    }
 }

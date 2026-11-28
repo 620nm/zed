@@ -216,6 +216,24 @@ impl ImeMirror {
         self.element.set_read_only(read_only);
     }
 
+    /// Points assistive technology at the element that stands in for GPUI's
+    /// focused node (see [`crate::a11y`]). Focus stays on this element so that
+    /// it keeps receiving keyboard input, so without this, screen readers
+    /// would only ever announce a text field.
+    pub(crate) fn set_active_descendant(&self, element_id: Option<&str>) {
+        let element: &web_sys::Element = self.element.as_ref();
+        if element.get_attribute("aria-activedescendant").as_deref() == element_id {
+            return;
+        }
+        let result = match element_id {
+            Some(element_id) => element.set_attribute("aria-activedescendant", element_id),
+            None => element.remove_attribute("aria-activedescendant"),
+        };
+        if let Err(error) = result {
+            log::warn!("Failed to set the active descendant: {error:?}");
+        }
+    }
+
     pub(crate) fn set_virtual_keyboard_enabled(&self, enabled: bool) {
         if let Err(error) = self
             .element
