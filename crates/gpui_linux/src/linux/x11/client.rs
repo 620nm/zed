@@ -63,8 +63,8 @@ use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
-    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
-    WindowVisibility, point, px,
+    RequestFrameOptions, ScrollDelta, Size, TouchEvent, TouchId, TouchPhase, WindowButtonLayout,
+    WindowParams, WindowVisibility, point, px,
 };
 use gpui_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -235,8 +235,10 @@ pub struct X11ClientState {
     pub(crate) cursor_hidden_window: Option<xproto::Window>,
 
     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
+    direct_touch_devices: HashSet<xinput::DeviceId>,
 
     pub(crate) supports_xinput_gestures: bool,
+    pub(crate) supports_xinput_touch: bool,
 
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
     pub(crate) clipboard: Clipboard,
@@ -403,15 +405,20 @@ impl X11Connection {
         );
         let supports_xinput_gestures = xinput_version.major_version > 2
             || (xinput_version.major_version == 2 && xinput_version.minor_version >= 4);
+        let supports_xinput_touch = xinput_version.major_version > 2
+            || (xinput_version.major_version == 2 && xinput_version.minor_version >= 2);
         log::info!(
-            "XInput version: {}.{}, gesture support: {}",
+            "XInput version: {}.{}, gesture support: {}, touch support: {}",
             xinput_version.major_version,
             xinput_version.minor_version,
             supports_xinput_gestures,
+            supports_xinput_touch,
         );
 
         let pointer_device_states =
             current_pointer_device_states(&xcb_connection, &BTreeMap::new()).unwrap_or_default();
+        let direct_touch_devices =
+            current_direct_touch_devices(&xcb_connection).unwrap_or_default();
 
         let atoms = XcbAtoms::new(&xcb_connection)
             .context("Failed to get XCB atoms")?
@@ -571,8 +578,10 @@ impl X11Connection {
                 invisible_cursor_cache: None,
 
                 pointer_device_states,
+                direct_touch_devices,
 
                 supports_xinput_gestures,
+                supports_xinput_touch,
 
                 clipboard,
                 clipboard_item: None,
@@ -1483,6 +1492,11 @@ impl X11Client {
                 ) {
                     state.pointer_device_states = pointer_device_states;
                 }
+                if let Some(direct_touch_devices) =
+                    current_direct_touch_devices(&state.xcb_connection)
+                {
+                    state.direct_touch_devices = direct_touch_devices;
+                }
             }
             Event::XinputDeviceChanged(event) => {
                 let mut state = self.0.borrow_mut();
@@ -1548,10 +1562,37 @@ impl X11Client {
                     phase: gpui::TouchPhase::Ended,
                 }));
             }
+            Event::XinputTouchBegin(event) => self.handle_touch_event(event, TouchPhase::Started),
+            Event::XinputTouchUpdate(event) => self.handle_touch_event(event, TouchPhase::Moved),
+            Event::XinputTouchEnd(event) => self.handle_touch_event(event, TouchPhase::Ended),
             _ => {}
         };
 
         Some(())
+    }
+
+    fn handle_touch_event(&self, event: xinput::TouchBeginEvent, phase: TouchPhase) {
+        let Some(window) = self.get_window(event.event) else {
+            return;
+        };
+        let state = self.0.borrow();
+        // Touchpads report multi-finger touches at the pointer, alongside the
+        // scroll and pinch events that already describe them.
+        if !state.direct_touch_devices.contains(&event.sourceid) {
+            return;
+        }
+        let position = point(
+            px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
+            px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
+        );
+        drop(state);
+        window.handle_input(PlatformInput::Touch(TouchEvent {
+            id: TouchId(u64::from(event.detail)),
+            phase,
+            position,
+            predicted_position: None,
+            force: None,
+        }));
     }
 
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
@@ -1772,6 +1813,7 @@ impl X11Client {
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
         let supports_xinput_gestures = state.supports_xinput_gestures;
+        let supports_xinput_touch = state.supports_xinput_touch;
         let is_bgr = state
             .resource_database
             .get_string("Xft.rgba", "Xft.Rgba")
@@ -1792,6 +1834,7 @@ impl X11Client {
             appearance,
             parent_window,
             supports_xinput_gestures,
+            supports_xinput_touch,
             is_bgr,
         )?;
         check_reply(
@@ -2572,6 +2615,34 @@ fn current_pointer_device_states(
         log::error!("Found no xinput mouse pointers.");
     }
     Some(pointer_device_states)
+}
+
+/// Queries the direct touch devices, such as touchscreens, whose touches land on the window
+/// under them.
+fn current_direct_touch_devices(
+    xcb_connection: &XCBConnection,
+) -> Option<HashSet<xinput::DeviceId>> {
+    let devices_query_result = get_reply(
+        || "Failed to query XInput devices",
+        xcb_connection.xinput_xi_query_device(XINPUT_ALL_DEVICES),
+    )
+    .log_err()?;
+
+    Some(
+        devices_query_result
+            .infos
+            .iter()
+            .filter(|info| {
+                info.classes.iter().any(|class| {
+                    class
+                        .data
+                        .as_touch()
+                        .is_some_and(|touch| touch.mode == xinput::TouchMode::DIRECT)
+                })
+            })
+            .map(|info| info.deviceid)
+            .collect(),
+    )
 }
 
 /// Returns true if the device is a pointer device. Does not include pointer device groups.
