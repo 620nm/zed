@@ -1639,6 +1639,10 @@ pub trait PlatformDispatcher: Send + Sync {
 #[expect(missing_docs)]
 pub trait PlatformTextSystem: Send + Sync {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<AddedFonts>;
+    /// Removes the faces of the given families that were installed with `add_fonts`.
+    ///
+    /// `FontId`s of removed faces are never reused, and using one must not panic.
+    fn remove_fonts(&self, families: &[SharedString]) -> Result<()>;
     /// Installs a nonblocking sink for unresolved grapheme clusters.
     fn set_missing_glyph_sink(&self, _sink: Option<Arc<dyn MissingGlyphSink>>) {}
     /// Get all available font names.
@@ -1688,6 +1692,10 @@ impl NoopTextSystem {
 impl PlatformTextSystem for NoopTextSystem {
     fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<AddedFonts> {
         Ok(AddedFonts::NotReported)
+    }
+
+    fn remove_fonts(&self, _families: &[SharedString]) -> Result<()> {
+        Ok(())
     }
 
     fn all_font_names(&self) -> Vec<String> {

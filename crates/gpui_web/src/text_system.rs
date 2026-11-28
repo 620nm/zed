@@ -6,8 +6,8 @@ use anyhow::{Context as _, Result, ensure};
 use gpui::{
     AddedFonts, Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, FontStyle, GlyphId, Hsla,
     LineLayout, MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph, Size, TextRenderingMode, point, px,
-    size,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph, SharedString, Size, TextRenderingMode,
+    point, px, size,
 };
 use gpui_wgpu::CosmicTextSystem;
 use parking_lot::RwLock;
@@ -257,6 +257,12 @@ impl PlatformTextSystem for WebTextSystem {
         let added = self.native.add_fonts(fonts)?;
         self.state.write().measurements.clear();
         Ok(added)
+    }
+
+    fn remove_fonts(&self, families: &[SharedString]) -> Result<()> {
+        self.native.remove_fonts(families)?;
+        self.state.write().measurements.clear();
+        Ok(())
     }
 
     fn all_font_names(&self) -> Vec<String> {

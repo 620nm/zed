@@ -9431,6 +9431,10 @@ mod tests {
             self.text_system.add_fonts(fonts)
         }
 
+        fn remove_fonts(&self, families: &[SharedString]) -> anyhow::Result<()> {
+            self.text_system.remove_fonts(families)
+        }
+
         fn all_font_names(&self) -> Vec<String> {
             self.text_system.all_font_names()
         }

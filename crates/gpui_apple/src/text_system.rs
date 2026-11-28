@@ -1,4 +1,4 @@
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use collections::{HashMap, HashSet};
 use core_foundation::{
     array::{CFArray, CFArrayRef},
@@ -72,7 +72,9 @@ struct FontKey {
 struct AppleTextSystemState {
     memory_source: MemSource,
     system_source: SystemSource,
-    fonts: Vec<FontKitFont>,
+    /// Indexed by `FontId`. Removed fonts leave `None` behind so that their `FontId`s are never
+    /// reused.
+    fonts: Vec<Option<FontKitFont>>,
     font_selections: HashMap<Font, FontId>,
     font_ids_by_postscript_name: HashMap<String, FontId>,
     font_ids_by_font_key: HashMap<FontKey, SmallVec<[FontId; 4]>>,
@@ -104,6 +106,10 @@ impl PlatformTextSystem for AppleTextSystem {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<AddedFonts> {
         self.0.write().add_fonts(fonts)?;
         Ok(AddedFonts::NotReported)
+    }
+
+    fn remove_fonts(&self, families: &[SharedString]) -> Result<()> {
+        self.0.write().remove_fonts(families)
     }
 
     fn all_font_names(&self) -> Vec<String> {
@@ -162,8 +168,8 @@ impl PlatformTextSystem for AppleTextSystem {
 
             let candidate_properties = candidates
                 .iter()
-                .map(|font_id| lock.fonts[font_id.0].properties())
-                .collect::<SmallVec<[_; 4]>>();
+                .map(|font_id| Ok(lock.font(*font_id)?.properties()))
+                .collect::<Result<SmallVec<[_; 4]>>>()?;
 
             let ix = font_kit::matching::find_best_match(
                 &candidate_properties,
@@ -181,12 +187,21 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-        font_kit_metrics_to_metrics(self.0.read().fonts[font_id.0].metrics())
+        match self.0.read().font(font_id) {
+            Ok(font) => font_kit_metrics_to_metrics(font.metrics()),
+            Err(error) => {
+                log::error!("{error:#}");
+                removed_font_metrics()
+            }
+        }
     }
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
         Ok(bounds_from_rect(
-            self.0.read().fonts[font_id.0].typographic_bounds(glyph_id.0)?,
+            self.0
+                .read()
+                .font(font_id)?
+                .typographic_bounds(glyph_id.0)?,
         ))
     }
 
@@ -280,6 +295,56 @@ impl AppleTextSystemState {
             .collect::<Result<Vec<_>>>()?;
         self.memory_source.add_fonts(fonts.into_iter())?;
         Ok(())
+    }
+
+    fn remove_fonts(&mut self, families: &[SharedString]) -> Result<()> {
+        let mut kept_handles = Vec::new();
+        let mut removed_postscript_names = HashSet::default();
+        for handle in self.memory_source.all_fonts()? {
+            let font = FontKitFont::from_handle(&handle)?;
+            if families
+                .iter()
+                .any(|family| family.as_ref() == font.family_name())
+            {
+                removed_postscript_names.extend(font.postscript_name());
+            } else {
+                kept_handles.push(handle);
+            }
+        }
+        if removed_postscript_names.is_empty() {
+            return Ok(());
+        }
+        self.memory_source = MemSource::from_fonts(kept_handles.into_iter())?;
+
+        let removed_font_ids = self
+            .postscript_names_by_font_id
+            .iter()
+            .filter(|(_, postscript_name)| removed_postscript_names.contains(*postscript_name))
+            .map(|(font_id, _)| *font_id)
+            .collect::<HashSet<_>>();
+        for font_id in &removed_font_ids {
+            if let Some(font) = self.fonts.get_mut(font_id.0) {
+                *font = None;
+            }
+            self.postscript_names_by_font_id.remove(font_id);
+        }
+        self.font_ids_by_postscript_name
+            .retain(|postscript_name, _| !removed_postscript_names.contains(postscript_name));
+        self.font_selections
+            .retain(|_, font_id| !removed_font_ids.contains(font_id));
+        self.font_ids_by_font_key.retain(|_, font_ids| {
+            !font_ids
+                .iter()
+                .any(|font_id| removed_font_ids.contains(font_id))
+        });
+        Ok(())
+    }
+
+    fn font(&self, font_id: FontId) -> Result<&FontKitFont> {
+        self.fonts
+            .get(font_id.0)
+            .and_then(Option::as_ref)
+            .with_context(|| format!("font {font_id:?} is not loaded"))
     }
 
     fn load_family(
@@ -386,19 +451,17 @@ impl AppleTextSystemState {
                 .insert(postscript_name.clone(), font_id);
             self.postscript_names_by_font_id
                 .insert(font_id, postscript_name);
-            self.fonts.push(font);
+            self.fonts.push(Some(font));
         }
         Ok(font_ids)
     }
 
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
-        Ok(size_from_vector2f(
-            self.fonts[font_id.0].advance(glyph_id.0)?,
-        ))
+        Ok(size_from_vector2f(self.font(font_id)?.advance(glyph_id.0)?))
     }
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
-        self.fonts[font_id.0].glyph_for_char(ch).map(GlyphId)
+        self.font(font_id).ok()?.glyph_for_char(ch).map(GlyphId)
     }
 
     fn id_for_native_font(&mut self, requested_font: CTFont) -> FontId {
@@ -412,9 +475,9 @@ impl AppleTextSystemState {
             self.postscript_names_by_font_id
                 .insert(font_id, postscript_name);
             self.fonts
-                .push(font_kit::font::Font::from_core_graphics_font(
+                .push(Some(font_kit::font::Font::from_core_graphics_font(
                     requested_font.copy_to_CGFont(),
-                ));
+                )));
             font_id
         }
     }
@@ -428,7 +491,7 @@ impl AppleTextSystemState {
     }
 
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        let font = &self.fonts[params.font_id.0];
+        let font = self.font(params.font_id)?;
         let scale = Transform2F::from_scale(params.scale_factor);
         let bounds: Bounds<DevicePixels> = bounds_from_rect_i(font.raster_bounds(
             params.glyph_id.0,
@@ -515,7 +578,7 @@ impl AppleTextSystemState {
             } else {
                 cx.set_gray_fill_color(0.0, 1.0);
             }
-            self.fonts[params.font_id.0]
+            self.font(params.font_id)?
                 .native_font()
                 .clone_with_font_size(f32::from(params.font_size) as CGFloat)
                 .draw_glyphs(
@@ -563,7 +626,9 @@ impl AppleTextSystemState {
 
                 let length = utf16_end - utf16_start;
                 let cf_range = CFRange::init(utf16_start, length);
-                let font = &self.fonts[run.font_id.0];
+                let Some(font) = self.fonts.get(run.font_id.0).and_then(Option::as_ref) else {
+                    continue;
+                };
 
                 let font_metrics = font.metrics();
                 let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
@@ -685,6 +750,22 @@ fn font_kit_metrics_to_metrics(metrics: Metrics) -> FontMetrics {
         cap_height: metrics.cap_height,
         x_height: metrics.x_height,
         bounding_box: bounds_from_rect(metrics.bounding_box),
+    }
+}
+
+// Text shaped before a font was removed can still ask for its metrics. Other metrics are
+// divided by `units_per_em`, so it must not be zero.
+fn removed_font_metrics() -> FontMetrics {
+    FontMetrics {
+        units_per_em: 1,
+        ascent: 0.0,
+        descent: 0.0,
+        line_gap: 0.0,
+        underline_position: 0.0,
+        underline_thickness: 0.0,
+        cap_height: 0.0,
+        x_height: 0.0,
+        bounding_box: Bounds::default(),
     }
 }
 
@@ -825,7 +906,11 @@ mod tests {
         let bom = "\u{feff}";
         let with_bom = format!("{bom}{text}");
         for size in [11., 17., 22.] {
-            let exact = fonts.0.read().fonts[font_id.0]
+            let exact = fonts
+                .0
+                .read()
+                .font(font_id)
+                .unwrap()
                 .native_font()
                 .clone_with_font_size(size as f64);
             let mut string = CFMutableAttributedString::new();
@@ -929,6 +1014,43 @@ mod tests {
         // Runs of different fonts that both fall back to Geeza Pro for Arabic.
         assert_eq!(glyphs("لا", &[(helvetica, 4)]).len(), 1, "لا as one run");
         assert_eq!(glyphs("لا", &[(helvetica, 2), (times, 2)]).len(), 2);
+    }
+
+    #[test]
+    fn test_remove_fonts() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![
+                include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf")
+                    .to_vec()
+                    .into(),
+            ])
+            .unwrap();
+        let lilex = fonts.font_id(&font("Lilex")).unwrap();
+
+        fonts.remove_fonts(&["Lilex".into()]).unwrap();
+
+        assert!(
+            fonts
+                .0
+                .read()
+                .memory_source
+                .all_families()
+                .unwrap()
+                .is_empty()
+        );
+        assert_ne!(fonts.font_id(&font("Lilex")).ok(), Some(lilex));
+        assert!(fonts.advance(lilex, GlyphId(1)).is_err());
+        assert_eq!(fonts.glyph_for_char(lilex, 'a'), None);
+        let layout = fonts.layout_line(
+            "abc",
+            px(16.),
+            &[FontRun {
+                font_id: lilex,
+                len: 3,
+            }],
+        );
+        assert_eq!(layout.len, 3);
     }
 
     #[test]

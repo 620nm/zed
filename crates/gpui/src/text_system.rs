@@ -308,6 +308,23 @@ impl TextSystem {
         Ok(added)
     }
 
+    /// Remove the fonts of the given families that were added with [`Self::add_fonts`].
+    ///
+    /// The text system releases its references to the removed fonts' data, although a platform
+    /// may keep its own copy. Fonts provided by the platform are not affected, and families
+    /// without added fonts are ignored.
+    ///
+    /// Cached font resolution and line layouts are invalidated after removal. The `FontId`s of
+    /// removed fonts are never reused, and text shaped with one may not render correctly until
+    /// it is shaped again.
+    pub fn remove_fonts(&self, families: &[SharedString]) -> Result<()> {
+        self.platform_text_system.remove_fonts(families)?;
+        self.font_ids_by_font.write().clear();
+        self.missing_glyph_reporter.reset();
+        self.font_generation.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
     /// Takes the receiver for missing-glyph reports.
     ///
     /// Only one receiver is available for each text system. Returns `None` when
