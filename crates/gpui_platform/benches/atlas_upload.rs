@@ -235,6 +235,7 @@ fn tile_scene(tile: AtlasTile) -> Scene {
                 a: 1.0,
             },
             transformation: TransformationMatrix::default(),
+            local_content_mask: content_mask,
         }),
         AtlasTextureKind::Polychrome => scene.insert_primitive(PolychromeSprite {
             order: 0,
@@ -246,6 +247,7 @@ fn tile_scene(tile: AtlasTile) -> Scene {
             content_mask,
             corner_radii: Corners::default(),
             transformation: TransformationMatrix::default(),
+            local_content_mask: content_mask,
         }),
         AtlasTextureKind::Subpixel => unreachable!(),
     }

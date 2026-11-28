@@ -527,6 +527,7 @@ struct Quad {
     Corners corner_radii;
     Edges border_widths;
     TransformationMatrix transformation;
+    Bounds local_content_mask;
     uint2 pad;
 };
 
@@ -617,6 +618,9 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         position = untransform_position(position, quad.transformation);
+        if (any(distance_from_clip_rect_impl(position, quad.local_content_mask) < 0.0)) {
+            return float4(0.0, 0.0, 0.0, 0.0);
+        }
         pixel_scale = transformation_scale(quad.transformation);
     }
 
@@ -946,6 +950,7 @@ struct Shadow {
     uint inset;
     uint pad; // align to 8 bytes
     TransformationMatrix transformation;
+    Bounds local_content_mask;
 };
 
 struct PreparedBlurredRoundedRect {
@@ -1058,6 +1063,9 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         position = untransform_position(position, shadow.transformation);
+        if (any(distance_from_clip_rect_impl(position, shadow.local_content_mask) < 0.0)) {
+            return float4(0.0, 0.0, 0.0, 0.0);
+        }
         pixel_scale = transformation_scale(shadow.transformation);
     }
 
@@ -1273,6 +1281,7 @@ struct Underline {
     float thickness;
     uint wavy;
     TransformationMatrix transformation;
+    Bounds local_content_mask;
 };
 
 struct UnderlineFragmentInput {
@@ -1325,6 +1334,9 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         position = untransform_position(position, underline.transformation);
+        if (any(distance_from_clip_rect_impl(position, underline.local_content_mask) < 0.0)) {
+            return float4(0.0, 0.0, 0.0, 0.0);
+        }
         pixel_scale = transformation_scale(underline.transformation);
         if (underline.wavy == 0u) {
             Corners square_corners = { 0.0, 0.0, 0.0, 0.0 };
@@ -1365,13 +1377,15 @@ struct MonochromeSprite {
     Bounds content_mask;
     Hsla color;
     TransformationMatrix transformation;
+    Bounds local_content_mask;
 };
 
 struct MonochromeSpriteFragmentInput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float4 color: COLOR;
-    float4 clip_distance: SV_ClipDistance;
+    float4 clip_distance: SV_ClipDistance0;
+    float4 local_clip_distance: SV_ClipDistance1;
 };
 
 StructuredBuffer<MonochromeSprite> mono_sprites: register(t1);
@@ -1383,6 +1397,8 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
     float4 device_position =
         to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
     float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
+    float2 local_position = unit_vertex * sprite.bounds.size + sprite.bounds.origin;
+    float4 local_clip_distance = distance_from_clip_rect_impl(local_position, sprite.local_content_mask);
     float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
     float4 color = hsla_to_rgba(sprite.color);
 
@@ -1391,6 +1407,7 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
     output.tile_position = tile_position;
     output.color = color;
     output.clip_distance = clip_distance;
+    output.local_clip_distance = local_clip_distance;
     return output;
 }
 
@@ -1433,6 +1450,7 @@ struct PolychromeSprite {
     Bounds content_mask;
     Corners corner_radii;
     TransformationMatrix transformation;
+    Bounds local_content_mask;
 };
 
 struct PolychromeSpriteFragmentInput {
@@ -1487,6 +1505,9 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         position = untransform_position(position, sprite.transformation);
+        if (any(distance_from_clip_rect_impl(position, sprite.local_content_mask) < 0.0)) {
+            return float4(0.0, 0.0, 0.0, 0.0);
+        }
         pixel_scale = transformation_scale(sprite.transformation);
 
         // The geometry reaches past the sprite to antialias its edges, so the sample is

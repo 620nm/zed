@@ -560,6 +560,7 @@ struct Quad {
     corner_radii: Corners,
     border_widths: Edges,
     transformation: TransformationMatrix,
+    local_content_mask: Bounds,
     pad: vec2<u32>,
 }
 
@@ -656,6 +657,9 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
             return vec4<f32>(0.0);
         }
         position = untransform_position(position, quad.transformation);
+        if (any(distance_from_clip_rect_impl(position, quad.local_content_mask) < vec4<f32>(0.0))) {
+            return vec4<f32>(0.0);
+        }
         pixel_scale = transformation_scale(quad.transformation);
     }
 
@@ -1071,6 +1075,7 @@ struct Shadow {
     inset: u32,
     pad: u32, // align to 8 bytes
     transformation: TransformationMatrix,
+    local_content_mask: Bounds,
 }
 
 struct ShadowVarying {
@@ -1184,6 +1189,9 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
             return vec4<f32>(0.0);
         }
         position = untransform_position(position, shadow.transformation);
+        if (any(distance_from_clip_rect_impl(position, shadow.local_content_mask) < vec4<f32>(0.0))) {
+            return vec4<f32>(0.0);
+        }
         pixel_scale = transformation_scale(shadow.transformation);
     }
 
@@ -1393,6 +1401,7 @@ struct Underline {
     thickness: f32,
     wavy: u32,
     transformation: TransformationMatrix,
+    local_content_mask: Bounds,
 }
 
 
@@ -1442,6 +1451,9 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
             return vec4<f32>(0.0);
         }
         position = untransform_position(position, underline.transformation);
+        if (any(distance_from_clip_rect_impl(position, underline.local_content_mask) < vec4<f32>(0.0))) {
+            return vec4<f32>(0.0);
+        }
         pixel_scale = transformation_scale(underline.transformation);
         if (underline.wavy == 0u) {
             let distance = quad_sdf(position, underline.bounds, Corners(0.0, 0.0, 0.0, 0.0));
@@ -1475,6 +1487,7 @@ struct MonochromeSprite {
     content_mask: Bounds,
     color: Hsla,
     transformation: TransformationMatrix,
+    local_content_mask: Bounds,
 }
 
 
@@ -1483,6 +1496,7 @@ struct MonoSpriteVarying {
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) color: vec4<f32>,
     @location(3) clip_distances: vec4<f32>,
+    @location(4) local_clip_distances: vec4<f32>,
 }
 
 @vertex
@@ -1496,6 +1510,8 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
     out.color = hsla_to_rgba(sprite.color);
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
+    let local_position = unit_vertex * sprite.bounds.size + sprite.bounds.origin;
+    out.local_clip_distances = distance_from_clip_rect_impl(local_position, sprite.local_content_mask);
     return out;
 }
 
@@ -1505,7 +1521,7 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
     let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
 
     // Alpha clip after using the derivatives.
-    if (any(input.clip_distances < vec4<f32>(0.0))) {
+    if (any(input.clip_distances < vec4<f32>(0.0)) || any(input.local_clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
     }
 
@@ -1524,6 +1540,7 @@ struct PolychromeSprite {
     content_mask: Bounds,
     corner_radii: Corners,
     transformation: TransformationMatrix,
+    local_content_mask: Bounds,
 }
 
 
@@ -1574,6 +1591,9 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
             return vec4<f32>(0.0);
         }
         position = untransform_position(position, sprite.transformation);
+        if (any(distance_from_clip_rect_impl(position, sprite.local_content_mask) < vec4<f32>(0.0))) {
+            return vec4<f32>(0.0);
+        }
         pixel_scale = transformation_scale(sprite.transformation);
 
         // The geometry reaches past the sprite to antialias its edges, so the sample is

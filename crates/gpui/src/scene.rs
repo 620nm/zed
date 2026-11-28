@@ -881,6 +881,10 @@ pub struct Quad {
     pub corner_radii: Corners<ScaledPixels>,
     pub border_widths: Edges<ScaledPixels>,
     pub transformation: TransformationMatrix,
+    /// The content mask in the primitive's own space, before its transformation. Along
+    /// with `content_mask`, this clips a transformed primitive to a clip that the
+    /// transformation turns.
+    pub local_content_mask: ContentMask<ScaledPixels>,
     pub pad: [u32; 2], // align to 16 bytes
 }
 
@@ -902,6 +906,10 @@ pub struct Underline {
     pub thickness: ScaledPixels,
     pub wavy: PaddedBool32,
     pub transformation: TransformationMatrix,
+    /// The content mask in the primitive's own space, before its transformation. Along
+    /// with `content_mask`, this clips a transformed primitive to a clip that the
+    /// transformation turns.
+    pub local_content_mask: ContentMask<ScaledPixels>,
 }
 
 impl From<Underline> for Primitive {
@@ -925,6 +933,10 @@ pub struct Shadow {
     pub inset: PaddedBool32,
     pub pad: u32, // align to 8 bytes
     pub transformation: TransformationMatrix,
+    /// The content mask in the primitive's own space, before its transformation. Along
+    /// with `content_mask`, this clips a transformed primitive to a clip that the
+    /// transformation turns.
+    pub local_content_mask: ContentMask<ScaledPixels>,
 }
 
 impl From<Shadow> for Primitive {
@@ -1105,6 +1117,10 @@ pub struct MonochromeSprite {
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
     pub transformation: TransformationMatrix,
+    /// The content mask in the primitive's own space, before its transformation. Along
+    /// with `content_mask`, this clips a transformed primitive to a clip that the
+    /// transformation turns.
+    pub local_content_mask: ContentMask<ScaledPixels>,
 }
 
 /// Refers to an animation of the scene a sprite is inserted into.
@@ -1179,6 +1195,10 @@ pub struct SubpixelSprite {
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
     pub transformation: TransformationMatrix,
+    /// The content mask in the primitive's own space, before its transformation. Along
+    /// with `content_mask`, this clips a transformed primitive to a clip that the
+    /// transformation turns.
+    pub local_content_mask: ContentMask<ScaledPixels>,
 }
 
 impl From<SubpixelSprite> for Primitive {
@@ -1200,6 +1220,10 @@ pub struct PolychromeSprite {
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
     pub transformation: TransformationMatrix,
+    /// The content mask in the primitive's own space, before its transformation. Along
+    /// with `content_mask`, this clips a transformed primitive to a clip that the
+    /// transformation turns.
+    pub local_content_mask: ContentMask<ScaledPixels>,
 }
 
 impl From<PolychromeSprite> for Primitive {
@@ -1389,6 +1413,7 @@ mod tests {
             thickness: ScaledPixels(1.),
             wavy: false.into(),
             transformation: TransformationMatrix::unit(),
+            local_content_mask: ContentMask { bounds: square(x) },
         }
     }
 

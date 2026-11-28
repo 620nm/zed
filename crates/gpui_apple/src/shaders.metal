@@ -143,6 +143,10 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
       return float4(0.0);
     }
     position = untransform_position(position, quad.transformation);
+    if (any(distance_from_clip_rect_impl(position, quad.local_content_mask.bounds) <
+            float4(0.0))) {
+      return float4(0.0);
+    }
     pixel_scale = transformation_scale(quad.transformation);
   }
 
@@ -634,6 +638,10 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
       return float4(0.0);
     }
     position = untransform_position(position, shadow.transformation);
+    if (any(distance_from_clip_rect_impl(position, shadow.local_content_mask.bounds) <
+            float4(0.0))) {
+      return float4(0.0);
+    }
     pixel_scale = transformation_scale(shadow.transformation);
   }
 
@@ -719,6 +727,10 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
       return float4(0.0);
     }
     position = untransform_position(position, underline.transformation);
+    if (any(distance_from_clip_rect_impl(position, underline.local_content_mask.bounds) <
+            float4(0.0))) {
+      return float4(0.0);
+    }
     pixel_scale = transformation_scale(underline.transformation);
     if (underline.wavy == 0u) {
       float distance = quad_sdf(position, underline.bounds,
@@ -754,6 +766,7 @@ struct MonochromeSpriteFragmentInput {
   float2 tile_position;
   float4 color [[flat]];
   float4 clip_distance;
+  float4 local_clip_distance;
 };
 
 vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
@@ -769,20 +782,27 @@ vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
       to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation, viewport_size);
   float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,
                                                  sprite.content_mask.bounds, sprite.transformation);
+  float2 local_position =
+      unit_vertex * float2(sprite.bounds.size.width, sprite.bounds.size.height) +
+      float2(sprite.bounds.origin.x, sprite.bounds.origin.y);
+  float4 local_clip_distance = distance_from_clip_rect_impl(
+      local_position, sprite.local_content_mask.bounds);
   float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
   float4 color = hsla_to_rgba(sprite.color);
   return MonochromeSpriteFragmentInput{
       device_position,
       tile_position,
       color,
-      {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
+      {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w},
+      local_clip_distance};
 }
 
 fragment float4 monochrome_sprite_fragment(
     MonochromeSpriteFragmentInput input [[stage_in]],
     constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
-  if (any(input.clip_distance < float4(0.0))) {
+  if (any(input.clip_distance < float4(0.0)) ||
+      any(input.local_clip_distance < float4(0.0))) {
     return float4(0.0);
   }
 
@@ -863,6 +883,10 @@ fragment float4 polychrome_sprite_fragment(
       return float4(0.0);
     }
     position = untransform_position(position, sprite.transformation);
+    if (any(distance_from_clip_rect_impl(position, sprite.local_content_mask.bounds) <
+            float4(0.0))) {
+      return float4(0.0);
+    }
     pixel_scale = transformation_scale(sprite.transformation);
 
     // The geometry reaches past the sprite to antialias its edges, so the
