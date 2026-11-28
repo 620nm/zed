@@ -1564,6 +1564,9 @@ impl X11Client {
             XimCallbackEvent::XimPreeditEvent(window, text) => {
                 self.xim_handle_preedit(window, text);
             }
+            XimCallbackEvent::XimPreeditDoneEvent(window) => {
+                self.xim_handle_preedit_done(window);
+            }
         };
     }
 
@@ -1647,6 +1650,18 @@ impl X11Client {
         let mut state = self.0.borrow_mut();
         state.restore_xim(ximc, xim_handler);
         drop(state);
+        Some(())
+    }
+
+    /// The input method may end a composition without committing it, such as
+    /// when it is cancelled. Whatever it was still composing is then discarded.
+    fn xim_handle_preedit_done(&self, window: xproto::Window) -> Option<()> {
+        let Some(window) = self.get_window(window) else {
+            log::error!("bug: Failed to get window for XIM preedit done");
+            return None;
+        };
+        self.0.borrow_mut().composing = false;
+        window.handle_ime_delete();
         Some(())
     }
 

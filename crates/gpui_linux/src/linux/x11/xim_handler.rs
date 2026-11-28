@@ -7,6 +7,7 @@ pub enum XimCallbackEvent {
     XimXEvent(x11rb::protocol::Event),
     XimPreeditEvent(xproto::Window, String),
     XimCommitEvent(xproto::Window, String),
+    XimPreeditDoneEvent(xproto::Window),
 }
 
 pub struct XimHandler {
@@ -128,6 +129,16 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             self.window,
             String::from(preedit_string),
         ));
+        Ok(())
+    }
+
+    fn handle_preedit_done(
+        &mut self,
+        _client: &mut C,
+        _input_method_id: u16,
+        _input_context_id: u16,
+    ) -> Result<(), ClientError> {
+        self.last_callback_event = Some(XimCallbackEvent::XimPreeditDoneEvent(self.window));
         Ok(())
     }
 }
