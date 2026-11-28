@@ -33,7 +33,9 @@ use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
-use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
+use crate::linux::{
+    Globals, Output, PendingActivation, WaylandClientStatePtr, get_window, ime_enabled_change,
+};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
@@ -1069,7 +1071,7 @@ impl WaylandWindowStatePtr {
         self.schedule_frame();
     }
 
-    fn update_ime_enabled(&self) {
+    pub(crate) fn update_ime_enabled(&self) {
         let mut state = self.state.borrow_mut();
         if !state.active {
             return;
@@ -1084,14 +1086,10 @@ impl WaylandWindowStatePtr {
             drop(state);
             false
         };
-        if Some(ime_enabled) == client.ime_enabled() {
-            return;
-        }
-
-        if ime_enabled {
-            client.enable_ime();
-        } else {
-            client.disable_ime();
+        match ime_enabled_change(ime_enabled, client.ime_enabled()) {
+            Some(true) => client.enable_ime(),
+            Some(false) => client.disable_ime(),
+            None => {}
         }
     }
 
@@ -1641,6 +1639,9 @@ impl WaylandWindowStatePtr {
         }
         if let Some(adapter) = self.state.borrow_mut().accesskit_adapter.as_mut() {
             adapter.update_window_focus_state(focus);
+        }
+        if focus {
+            self.update_ime_enabled();
         }
     }
 
