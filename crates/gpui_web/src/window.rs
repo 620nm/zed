@@ -852,6 +852,12 @@ impl PlatformWindow for WebWindow {
     }
 
     fn text_input_state_changed(&self, change: TextInputStateChange) {
+        // The mirror still holds the text around the selection of the input
+        // that lost focus, where IMEs and keyboards can read it back. Sync it
+        // to the app's state, which clears it when no input handler remains.
+        if matches!(change, TextInputStateChange::FocusLost) {
+            ImeMirror::schedule_sync(&self.inner);
+        }
         // React to editability transitions, not each frame: manually dismissing
         // the keyboard must remain effective until another editing gesture.
         // On desktop, the DOM input remains the keyboard event receiver even
