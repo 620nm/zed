@@ -390,6 +390,8 @@ pub(crate) struct WaylandClientState {
     pre_edit_text: Option<String>,
     ime_pre_edit: Option<String>,
     ime_pre_edit_range: Option<Range<usize>>,
+    ime_commit: Option<String>,
+    ime_delete_surrounding: Option<(u32, u32)>,
     composing: bool,
     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
     // Surface to Window mapping
@@ -1183,6 +1185,8 @@ impl WaylandConnection {
             pre_edit_text: None,
             ime_pre_edit: None,
             ime_pre_edit_range: None,
+            ime_commit: None,
+            ime_delete_surrounding: None,
             composing: false,
             last_ime_cursor_rectangle: None,
             outputs: HashMap::default(),
@@ -2102,6 +2106,8 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                 if let Some(text_input) = state.text_input.take() {
                     text_input.destroy();
                     state.ime_pre_edit = None;
+                    state.ime_commit = None;
+                    state.ime_delete_surrounding = None;
                     state.composing = false;
                 }
 
@@ -2437,29 +2443,13 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
             }
             zwp_text_input_v3::Event::CommitString { text } => {
                 state.composing = false;
-                let Some(window) = state.keyboard_focused_window.clone() else {
-                    return;
-                };
-
-                if let Some(commit_text) = text {
-                    drop(state);
-                    // IBus Intercepts keys like `a`, `b`, but those keys are needed for vim mode.
-                    // We should only send ASCII characters to Zed, otherwise a user could remap a letter like `か` or `相`.
-                    if commit_text.len() == 1 {
-                        window.handle_input(PlatformInput::KeyDown(KeyDownEvent {
-                            keystroke: Keystroke {
-                                modifiers: Modifiers::default(),
-                                key: commit_text.clone(),
-                                key_char: Some(commit_text),
-                            },
-                            is_held: false,
-                            prefer_character_input: false,
-                            physical_key: None,
-                        }));
-                    } else {
-                        window.handle_ime(ImeInput::InsertText(commit_text));
-                    }
-                }
+                state.ime_commit = text;
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                state.ime_delete_surrounding = Some((before_length, after_length));
             }
             zwp_text_input_v3::Event::PreeditString {
                 text,
@@ -2475,9 +2465,43 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
             zwp_text_input_v3::Event::Done { serial } => {
                 let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
                 state.serial_tracker.update(SerialKind::InputMethod, serial);
+                let delete_surrounding = state.ime_delete_surrounding.take();
+                let commit = state.ime_commit.take();
                 let Some(window) = state.keyboard_focused_window.clone() else {
                     return;
                 };
+
+                // The protocol orders the changes `done` applies: delete the
+                // surrounding text where the old preedit was, insert the
+                // commit string, then show the new preedit.
+                if delete_surrounding.is_some() || commit.is_some() {
+                    drop(state);
+                    if let Some((before_length, after_length)) = delete_surrounding {
+                        window.handle_ime(ImeInput::DeleteSurroundingText {
+                            before_length: before_length as usize,
+                            after_length: after_length as usize,
+                        });
+                    }
+                    if let Some(commit_text) = commit {
+                        // IBus Intercepts keys like `a`, `b`, but those keys are needed for vim mode.
+                        // We should only send ASCII characters to Zed, otherwise a user could remap a letter like `か` or `相`.
+                        if commit_text.len() == 1 {
+                            window.handle_input(PlatformInput::KeyDown(KeyDownEvent {
+                                keystroke: Keystroke {
+                                    modifiers: Modifiers::default(),
+                                    key: commit_text.clone(),
+                                    key_char: Some(commit_text),
+                                },
+                                is_held: false,
+                                prefer_character_input: false,
+                                physical_key: None,
+                            }));
+                        } else {
+                            window.handle_ime(ImeInput::InsertText(commit_text));
+                        }
+                    }
+                    state = client.borrow_mut();
+                }
 
                 if let Some(text) = state.ime_pre_edit.take() {
                     let range = state.ime_pre_edit_range.take();
