@@ -22,6 +22,13 @@ float2 to_tile_position(float2 unit_vertex, AtlasTile tile,
                         constant Size_DevicePixels *atlas_size);
 float4 distance_from_clip_rect_transformed(float2 unit_vertex, Bounds_ScaledPixels bounds,
                                Bounds_ScaledPixels clip_bounds, TransformationMatrix transformation);
+float4 distance_from_clip_rect_impl(float2 position, Bounds_ScaledPixels clip_bounds);
+bool is_transformed(TransformationMatrix transformation);
+float2 transform_position(float2 position, TransformationMatrix transformation);
+float2 untransform_position(float2 position, TransformationMatrix transformation);
+float transformation_scale(TransformationMatrix transformation);
+float2 transformed_vertex(float2 unit_vertex, Bounds_ScaledPixels bounds,
+                          TransformationMatrix transformation);
 
 struct ClippedVertex {
   float2 position;
@@ -33,7 +40,7 @@ ClippedVertex clip_to_mask(float2 unit_vertex, Bounds_ScaledPixels bounds,
                            Bounds_ScaledPixels mask);
 float corner_dash_velocity(float dv1, float dv2);
 float dash_alpha(float t, float period, float length, float dash_velocity,
-                 float antialias_threshold);
+                 float antialias_threshold, float pixel_scale);
 float quarter_ellipse_sdf(float2 point, float2 radii);
 float pick_corner_radius(float2 center_to_point, Corners_ScaledPixels corner_radii);
 float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
@@ -73,7 +80,8 @@ float quad_depth(uint quad_id, float depth_scale) {
 bool is_opaque_rectangle(Quad quad) {
   return quad.background.tag == 0u && quad.background.solid.a >= 1.0 &&
          !has_rounded_corners(quad.corner_radii) &&
-         !has_border(quad.border_widths);
+         !has_border(quad.border_widths) &&
+         !is_transformed(quad.transformation);
 }
 
 vertex QuadFragmentInput quad_vertex(
@@ -90,13 +98,23 @@ vertex QuadFragmentInput quad_vertex(
   }
 
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
-  ClippedVertex clipped =
-      clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
+  bool transformed = is_transformed(quad.transformation);
+  float4 device_position;
+  if (transformed) {
+    // Clipping a rectangle in screen space wouldn't leave one in the quad's own
+    // space, so transformed quads are clipped by the fragment shader instead.
+    float2 position =
+        transformed_vertex(unit_vertex, quad.bounds, quad.transformation);
+    device_position = to_device_position_impl(
+        transform_position(position, quad.transformation), viewport_size);
+  } else {
+    ClippedVertex clipped =
+        clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
+    device_position = to_device_position_impl(clipped.position, viewport_size);
+  }
   device_position.z = quad_depth(quad_id, *depth_scale);
   float4 border_color = hsla_to_rgba(quad.border_color);
-  bool simple = !is_shaped(quad) && quad.background.tag == 0u;
+  bool simple = !is_shaped(quad) && quad.background.tag == 0u && !transformed;
   PreparedBackground background = prepare_background(quad.background);
 
   return QuadFragmentInput{
@@ -114,18 +132,32 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   }
 
   Quad quad = quads[input.quad_id];
+
+  // Distances are measured in the quad's own space, where a device pixel spans
+  // `1.0 / pixel_scale` units.
+  float2 position = input.position.xy;
+  float pixel_scale = 1.0;
+  if (is_transformed(quad.transformation)) {
+    if (any(distance_from_clip_rect_impl(position, quad.content_mask.bounds) <
+            float4(0.0))) {
+      return float4(0.0);
+    }
+    position = untransform_position(position, quad.transformation);
+    pixel_scale = transformation_scale(quad.transformation);
+  }
+
   float4 background = background_color(input.background, quad.background,
-                                       quad.bounds, input.position.xy);
+                                       quad.bounds, position);
   bool unrounded = !has_rounded_corners(quad.corner_radii);
 
   float2 size = float2(quad.bounds.size.width, quad.bounds.size.height);
   float2 half_size = size / 2.0;
-  float2 point = input.position.xy - float2(quad.bounds.origin.x, quad.bounds.origin.y);
+  float2 point = position - float2(quad.bounds.origin.x, quad.bounds.origin.y);
   float2 center_to_point = point - half_size;
 
-  // Signed distance field threshold for inclusion of pixels. 0.5 is the
-  // minimum distance between the center of the pixel and the edge.
-  const float antialias_threshold = 0.5;
+  // Signed distance field threshold for inclusion of pixels. Half a device
+  // pixel is the minimum distance between the center of the pixel and the edge.
+  const float antialias_threshold = 0.5 / pixel_scale;
 
   // Radius of the nearest corner
   float corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
@@ -196,7 +228,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
                      straight_border_inner_corner_to_point.y);
   } else if (is_beyond_inner_straight_border) {
     // Fast path for points that must be outside the inner edge
-    inner_sdf = -1.0;
+    inner_sdf = -1.0 / pixel_scale;
   } else if (reduced_border.x == reduced_border.y) {
     // Fast path for circular inner edge.
     inner_sdf = -(outer_sdf + reduced_border.x);
@@ -372,7 +404,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
         float dash_count = floor(max_t);
         float dash_period = max_t / dash_count;
         border_color.a *= dash_alpha(t, dash_period, dash_length, dash_velocity,
-                                     antialias_threshold);
+                                     antialias_threshold, pixel_scale);
       } else if (unrounded) {
         // When there isn't enough space for the full gap between the
         // two start / end dashes of a straight border, reduce gap to
@@ -381,16 +413,17 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
         if (dash_gap > 0.0) {
           float dash_period = dash_length + dash_gap;
           border_color.a *= dash_alpha(t, dash_period, dash_length, dash_velocity,
-                                       antialias_threshold);
+                                       antialias_threshold, pixel_scale);
         }
       }
     }
 
-    border_color.a *= saturate(antialias_threshold - inner_sdf);
+    border_color.a *= saturate((antialias_threshold - inner_sdf) * pixel_scale);
     color = over(background, border_color);
   }
 
-  return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf));
+  return color * float4(1.0, 1.0, 1.0,
+                        saturate((antialias_threshold - outer_sdf) * pixel_scale));
 }
 
 // Returns the dash velocity of a corner given the dash velocity of the two
@@ -415,7 +448,7 @@ float corner_dash_velocity(float dv1, float dv2) {
 // `t` is within the dash when `fmod(t, period) < length`.
 float dash_alpha(
     float t, float period, float length, float dash_velocity,
-    float antialias_threshold) {
+    float antialias_threshold, float pixel_scale) {
   float half_period = period / 2.0;
   float half_length = length / 2.0;
   // Value in [-half_period, half_period]
@@ -424,7 +457,8 @@ float dash_alpha(
   // Signed distance for the dash, negative values are inside the dash
   float signed_distance = abs(centered) - half_length;
   // Antialiased alpha based on the signed distance
-  return saturate(antialias_threshold - signed_distance / dash_velocity);
+  return saturate((antialias_threshold - signed_distance / dash_velocity) *
+                  pixel_scale);
 }
 
 // This approximates distance to the nearest point to a quarter ellipse in a way
@@ -559,10 +593,17 @@ vertex ShadowFragmentInput shadow_vertex(
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   Shadow shadow = shadows[shadow_id];
 
-  ClippedVertex clipped =
-      clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
+  float4 device_position;
+  if (is_transformed(shadow.transformation)) {
+    float2 position =
+        transformed_vertex(unit_vertex, shadow.bounds, shadow.transformation);
+    device_position = to_device_position_impl(
+        transform_position(position, shadow.transformation), viewport_size);
+  } else {
+    ClippedVertex clipped =
+        clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask.bounds);
+    device_position = to_device_position_impl(clipped.position, viewport_size);
+  }
   float4 color = hsla_to_rgba(shadow.color);
   PreparedBlurredRoundedRect blur = prepare_blurred_rounded_rect(
       float2(shadow.shape_bounds.size.width, shadow.shape_bounds.size.height),
@@ -583,18 +624,31 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
                                 [[buffer(ShadowInputIndex_Shadows)]]) {
   Shadow shadow = shadows[input.shadow_id];
 
+  // Distances are measured in the shadow's own space, where a device pixel
+  // spans `1.0 / pixel_scale` units.
+  float2 position = input.position.xy;
+  float pixel_scale = 1.0;
+  if (is_transformed(shadow.transformation)) {
+    if (any(distance_from_clip_rect_impl(position, shadow.content_mask.bounds) <
+            float4(0.0))) {
+      return float4(0.0);
+    }
+    position = untransform_position(position, shadow.transformation);
+    pixel_scale = transformation_scale(shadow.transformation);
+  }
+
   float alpha;
   if (shadow.blur_radius == 0.) {
-    float distance = quad_sdf(input.position.xy, shadow.shape_bounds,
-                              shadow.shape_corner_radii);
-    alpha = saturate(0.5 - distance);
+    float distance =
+        quad_sdf(position, shadow.shape_bounds, shadow.shape_corner_radii);
+    alpha = saturate(0.5 - distance * pixel_scale);
   } else {
     float2 origin = float2(shadow.shape_bounds.origin.x, shadow.shape_bounds.origin.y);
     float2 size = float2(shadow.shape_bounds.size.width, shadow.shape_bounds.size.height);
     float2 center = origin + size / 2.;
     PreparedBlurredRoundedRect blur = {input.blur_shape, input.blur_r1,
                                        input.blur_exponent, input.blur_scale};
-    alpha = blurred_rounded_rect(input.position.xy - center, blur);
+    alpha = blurred_rounded_rect(position - center, blur);
   }
 
   if (shadow.inset != 0u) {
@@ -602,8 +656,8 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
     alpha = 1. - alpha;
     float element_distance =
-        quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
-    alpha *= saturate(0.5 - element_distance);
+        quad_sdf(position, shadow.bounds, shadow.corner_radii);
+    alpha *= saturate(0.5 - element_distance * pixel_scale);
   }
 
   return input.color * float4(1., 1., 1., alpha);
@@ -622,15 +676,24 @@ vertex UnderlineFragmentInput underline_vertex(
     [[buffer(GlobalInputIndex_ViewportSize)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   Underline underline = underlines[underline_id];
-  ClippedVertex clipped = clip_to_mask(unit_vertex, underline.bounds,
-                                       underline.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
+  bool transformed = is_transformed(underline.transformation);
+  float4 device_position;
+  if (transformed) {
+    float2 position = transformed_vertex(unit_vertex, underline.bounds,
+                                         underline.transformation);
+    device_position = to_device_position_impl(
+        transform_position(position, underline.transformation), viewport_size);
+  } else {
+    ClippedVertex clipped = clip_to_mask(unit_vertex, underline.bounds,
+                                         underline.content_mask.bounds);
+    device_position = to_device_position_impl(clipped.position, viewport_size);
+  }
   float4 color = hsla_to_rgba(underline.color);
+  bool simple = underline.wavy == 0u && !transformed;
   return UnderlineFragmentInput{
       device_position,
       color,
-      underline_id | (underline.wavy == 0u ? SIMPLE_PRIMITIVE_FLAG : 0u)};
+      underline_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u)};
 }
 
 fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
@@ -644,11 +707,32 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
   }
 
   Underline underline = underlines[input.underline_id];
+
+  // Distances are measured in the underline's own space, where a device pixel
+  // spans `1.0 / pixel_scale` units.
+  float2 position = input.position.xy;
+  float pixel_scale = 1.0;
+  if (is_transformed(underline.transformation)) {
+    if (any(distance_from_clip_rect_impl(position,
+                                         underline.content_mask.bounds) <
+            float4(0.0))) {
+      return float4(0.0);
+    }
+    position = untransform_position(position, underline.transformation);
+    pixel_scale = transformation_scale(underline.transformation);
+    if (underline.wavy == 0u) {
+      float distance = quad_sdf(position, underline.bounds,
+                                Corners_ScaledPixels{0., 0., 0., 0.});
+      return input.color *
+             float4(1., 1., 1., saturate(0.5 - distance * pixel_scale));
+    }
+  }
+
   float half_thickness = underline.thickness * 0.5;
   float2 origin =
       float2(underline.bounds.origin.x, underline.bounds.origin.y);
 
-  float2 st = ((input.position.xy - origin) / underline.bounds.size.height) -
+  float2 st = ((position - origin) / underline.bounds.size.height) -
               float2(0., 0.5);
   float frequency = (M_PI_F * WAVE_FREQUENCY * underline.thickness) / underline.bounds.size.height;
   float amplitude = (underline.thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.height;
@@ -660,7 +744,8 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
   float distance_from_top_border = distance_in_pixels - half_thickness;
   float distance_from_bottom_border = distance_in_pixels + half_thickness;
   float alpha = saturate(
-      0.5 - max(-distance_from_bottom_border, distance_from_top_border));
+      0.5 - max(-distance_from_bottom_border, distance_from_top_border) *
+                pixel_scale);
   return input.color * float4(1., 1., 1., alpha);
 }
 
@@ -726,14 +811,27 @@ vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
     [[buffer(SpriteInputIndex_AtlasTextureSize)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   PolychromeSprite sprite = sprites[sprite_id];
-  ClippedVertex clipped =
-      clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
-  float2 tile_position =
-      to_tile_position(clipped.unit_vertex, sprite.tile, atlas_size);
-  bool simple =
-      !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
+  bool transformed = is_transformed(sprite.transformation);
+  float4 device_position;
+  float2 tile_position;
+  if (transformed) {
+    float2 position =
+        transformed_vertex(unit_vertex, sprite.bounds, sprite.transformation);
+    device_position = to_device_position_impl(
+        transform_position(position, sprite.transformation), viewport_size);
+    float2 origin = float2(sprite.bounds.origin.x, sprite.bounds.origin.y);
+    float2 size = float2(sprite.bounds.size.width, sprite.bounds.size.height);
+    tile_position =
+        to_tile_position((position - origin) / size, sprite.tile, atlas_size);
+  } else {
+    ClippedVertex clipped =
+        clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask.bounds);
+    device_position = to_device_position_impl(clipped.position, viewport_size);
+    tile_position =
+        to_tile_position(clipped.unit_vertex, sprite.tile, atlas_size);
+  }
+  bool simple = !has_rounded_corners(sprite.corner_radii) &&
+                sprite.grayscale == 0u && !transformed;
   return PolychromeSpriteFragmentInput{
       device_position,
       tile_position,
@@ -754,15 +852,42 @@ fragment float4 polychrome_sprite_fragment(
   }
 
   PolychromeSprite sprite = sprites[input.sprite_id];
+
+  // Distances are measured in the sprite's own space, where a device pixel
+  // spans `1.0 / pixel_scale` units.
+  float2 position = input.position.xy;
+  float pixel_scale = 1.0;
+  if (is_transformed(sprite.transformation)) {
+    if (any(distance_from_clip_rect_impl(position, sprite.content_mask.bounds) <
+            float4(0.0))) {
+      return float4(0.0);
+    }
+    position = untransform_position(position, sprite.transformation);
+    pixel_scale = transformation_scale(sprite.transformation);
+
+    // The geometry reaches past the sprite to antialias its edges, so the
+    // sample is kept within the sprite's tile, away from its neighbors in the
+    // atlas.
+    float2 atlas_size =
+        float2(atlas_texture.get_width(), atlas_texture.get_height());
+    float2 tile_origin =
+        float2(sprite.tile.bounds.origin.x, sprite.tile.bounds.origin.y);
+    float2 tile_end = tile_origin + float2(sprite.tile.bounds.size.width,
+                                           sprite.tile.bounds.size.height);
+    float2 tile_position = clamp(input.tile_position,
+                                 (tile_origin + 0.5) / atlas_size,
+                                 (tile_end - 0.5) / atlas_size);
+    color = atlas_texture.sample(atlas_texture_sampler, tile_position, level(0));
+  }
+
   if (sprite.grayscale) {
     float grayscale = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
     color.r = grayscale;
     color.g = grayscale;
     color.b = grayscale;
   }
-  float distance =
-      quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
-  color.a *= input.opacity * saturate(0.5 - distance);
+  float distance = quad_sdf(position, sprite.bounds, sprite.corner_radii);
+  color.a *= input.opacity * saturate(0.5 - distance * pixel_scale);
   return color;
 }
 
@@ -1216,6 +1341,64 @@ float4 distance_from_clip_rect_transformed(float2 unit_vertex, Bounds_ScaledPixe
                 clip_bounds.origin.x + clip_bounds.size.width - transformed_position.x,
                 transformed_position.y - clip_bounds.origin.y,
                 clip_bounds.origin.y + clip_bounds.size.height - transformed_position.y);
+}
+
+float4 distance_from_clip_rect_impl(float2 position, Bounds_ScaledPixels clip_bounds) {
+  return float4(position.x - clip_bounds.origin.x,
+                clip_bounds.origin.x + clip_bounds.size.width - position.x,
+                position.y - clip_bounds.origin.y,
+                clip_bounds.origin.y + clip_bounds.size.height - position.y);
+}
+
+bool is_transformed(TransformationMatrix transformation) {
+  return transformation.rotation_scale[0][0] != 1. ||
+         transformation.rotation_scale[0][1] != 0. ||
+         transformation.rotation_scale[1][0] != 0. ||
+         transformation.rotation_scale[1][1] != 1. ||
+         transformation.translation[0] != 0. ||
+         transformation.translation[1] != 0.;
+}
+
+float2 transform_position(float2 position, TransformationMatrix transformation) {
+  return float2(position.x * transformation.rotation_scale[0][0] +
+                    position.y * transformation.rotation_scale[0][1] +
+                    transformation.translation[0],
+                position.x * transformation.rotation_scale[1][0] +
+                    position.y * transformation.rotation_scale[1][1] +
+                    transformation.translation[1]);
+}
+
+// Where a position in the viewport lies within the bounds of a transformed
+// primitive.
+float2 untransform_position(float2 position, TransformationMatrix transformation) {
+  float xx = transformation.rotation_scale[0][0];
+  float xy = transformation.rotation_scale[0][1];
+  float yx = transformation.rotation_scale[1][0];
+  float yy = transformation.rotation_scale[1][1];
+  float2 offset = position - float2(transformation.translation[0],
+                                    transformation.translation[1]);
+  return float2(yy * offset.x - xy * offset.y, xx * offset.y - yx * offset.x) /
+         (xx * yy - xy * yx);
+}
+
+// How many device pixels a unit of a transformed primitive's bounds spans, on
+// average over its two axes.
+float transformation_scale(TransformationMatrix transformation) {
+  return sqrt(fabs(transformation.rotation_scale[0][0] *
+                       transformation.rotation_scale[1][1] -
+                   transformation.rotation_scale[0][1] *
+                       transformation.rotation_scale[1][0]));
+}
+
+// A corner of a transformed primitive's bounds, moved out by a device pixel so
+// that its antialiased edges are drawn in full.
+float2 transformed_vertex(float2 unit_vertex, Bounds_ScaledPixels bounds,
+                          TransformationMatrix transformation) {
+  float scale = transformation_scale(transformation);
+  float margin = scale == 0. ? 0. : 1. / scale;
+  float2 origin = float2(bounds.origin.x, bounds.origin.y);
+  float2 size = float2(bounds.size.width, bounds.size.height);
+  return origin - margin + unit_vertex * (size + 2. * margin);
 }
 
 float4 over(float4 below, float4 above) {

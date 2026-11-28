@@ -14,6 +14,8 @@ use crate::{
     linear, point, px, quadratic, radians, size,
 };
 use gpui_util::ResultExt;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 /// An SVG element.
 pub struct Svg {
@@ -239,8 +241,9 @@ impl InteractiveElement for Svg {
     }
 }
 
-/// A transformation to apply to an SVG element.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A transformation to apply to an element, with [`Styled::transform`], or to the
+/// image of an SVG element, with [`Svg::with_transformation`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Transformation {
     scale: Size<f32>,
     translate: Point<Pixels>,
@@ -285,7 +288,8 @@ impl Transformation {
         }
     }
 
-    /// Create a new Transformation that multiplies the SVG's alpha by `alpha`.
+    /// Create a new Transformation that multiplies the alpha of the SVG, or the opacity of
+    /// the element, by `alpha`.
     pub fn alpha(alpha: f32) -> Self {
         Self {
             alpha,
@@ -293,8 +297,8 @@ impl Transformation {
         }
     }
 
-    /// Update the alpha factor of this transformation. Unlike an element's
-    /// opacity, this only applies to the SVG itself.
+    /// Update the alpha factor of this transformation. Applied to an SVG, unlike an
+    /// element's opacity, this only applies to the SVG itself.
     pub fn with_alpha(mut self, alpha: f32) -> Self {
         self.alpha = alpha;
         self
@@ -555,8 +559,8 @@ mod tests {
 
     use crate::{
         Context, Easing, IntoElement, Render, SpriteAnimationId, Styled, TestAppContext,
-        TimedTransformation, Transformation, VisualTestContext, Window, div, prelude::*, px, red,
-        size, svg,
+        TimedTransformation, Transformation, VisualTestContext, Window, div, point, prelude::*, px,
+        red, size, svg,
     };
 
     const SQUARE_SVG: &[u8] =
@@ -698,6 +702,59 @@ mod tests {
         let second_beat = pose_after(Duration::from_millis(200)).rotation_scale[0][0];
         assert!(second_beat > 1.05 && second_beat < 1.09);
         assert!((pose_after(Duration::from_millis(599)).rotation_scale[0][0] - 1.).abs() < 1e-3);
+    }
+
+    struct TranslatedSvgView;
+
+    impl Render for TranslatedSvgView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .transform(Transformation::translate(point(px(100.), px(0.))))
+                .child(
+                    svg()
+                        .data(SQUARE_SVG)
+                        .size(px(16.))
+                        .text_color(red())
+                        .with_timed_transformation(TimedTransformation::rotation(
+                            Duration::from_secs(1),
+                            Transformation::default(),
+                        )),
+                )
+        }
+    }
+
+    #[crate::test]
+    fn test_animation_keeps_the_element_transformation(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| TranslatedSvgView);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.advance_scene_animations(cx);
+            let sprite = window
+                .rendered_frame
+                .scene
+                .monochrome_sprites
+                .iter()
+                .find(|sprite| sprite.animation != SpriteAnimationId::NONE)
+                .expect("the SVG should be painted as an animated sprite");
+
+            // A quarter turn around the SVG's center, which its parent then moves right.
+            let [[a, b], [c, d]] = sprite.transformation.rotation_scale;
+            for (actual, expected) in [a, b, c, d].iter().zip([0., -1., 1., 0.]) {
+                assert!(
+                    (actual - expected).abs() < 1e-5,
+                    "{:?}",
+                    sprite.transformation
+                );
+            }
+            let center = sprite.bounds.center();
+            let moved = sprite
+                .transformation
+                .apply(point(px(center.x.0), px(center.y.0)));
+            assert!((moved.x.0 - center.x.0 - 100. * window.scale_factor()).abs() < 1e-3);
+            assert!((moved.y.0 - center.y.0).abs() < 1e-3);
+        });
     }
 
     #[crate::test]

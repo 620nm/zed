@@ -8,8 +8,8 @@ use crate::{
     AbsoluteLength, App, Background, BackgroundTag, BorderStyle, Bounds, ContentMask, Corners,
     CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
     FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels, Point,
-    PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun, Window, black, phi,
-    point, px, quad, rems, size,
+    PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun, Transformation,
+    TransformationMatrix, Window, black, phi, point, px, quad, rems, size,
 };
 use collections::HashSet;
 use refineable::Refineable;
@@ -300,6 +300,10 @@ pub struct Style {
 
     /// The opacity of this element
     pub opacity: Option<f32>,
+
+    /// The transformation applied to this element and its children after layout, around
+    /// the center of the element
+    pub transformation: Option<Transformation>,
 
     /// The grid columns of this element
     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
@@ -633,6 +637,28 @@ impl Style {
         }
     }
 
+    /// The transformation of an element with this style laid out in `bounds`, mapping its
+    /// coordinates to those of its parent.
+    pub(crate) fn transformation_matrix(
+        &self,
+        bounds: Bounds<Pixels>,
+    ) -> Option<TransformationMatrix> {
+        self.transformation
+            .map(|transformation| transformation.into_matrix(bounds.center(), 1.))
+    }
+
+    /// The opacity of an element with this style, including the alpha of its transformation.
+    pub(crate) fn element_opacity(&self) -> Option<f32> {
+        let alpha = self
+            .transformation
+            .map(|transformation| transformation.alpha_factor())
+            .filter(|alpha| *alpha != 1.);
+        match (self.opacity, alpha) {
+            (Some(opacity), Some(alpha)) => Some(opacity * alpha),
+            (opacity, alpha) => opacity.or(alpha),
+        }
+    }
+
     /// Get the content mask for this element style, based on the given bounds.
     /// If the element does not hide its overflow, this will return `None`.
     pub fn overflow_mask(
@@ -686,6 +712,18 @@ impl Style {
 
     /// Paints the background of an element styled with this style.
     pub fn paint(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+        continuation: impl FnOnce(&mut Window, &mut App),
+    ) {
+        window.with_element_transformation(self.transformation_matrix(bounds), |window| {
+            self.paint_transformed(bounds, window, cx, continuation)
+        })
+    }
+
+    fn paint_transformed(
         &self,
         bounds: Bounds<Pixels>,
         window: &mut Window,
@@ -809,6 +847,7 @@ impl Default for Style {
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,
+            transformation: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,

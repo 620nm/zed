@@ -706,8 +706,10 @@ fn monotone_quadratic_root(a: f32, b: f32, c: f32, direction: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::{
-        ContentMask, Outline, PaintedPath, Path, PathBuilder, Pixels, Scene, black, px, size,
+        ContentMask, Outline, PaintedPath, Path, PathBuilder, Pixels, Scene, TransformationMatrix,
+        black, px, size,
     };
+    use std::f32::consts::FRAC_PI_2;
 
     /// A rectangle spanning many cells is four edge strips, four corners and
     /// one interior, however many cells it covers.
@@ -828,6 +830,35 @@ mod tests {
                     f32::from_bits(y),
                 );
             }
+        }
+    }
+
+    /// A transformed path covers what the transformation maps its area to, curves
+    /// included.
+    #[test]
+    fn transformed_path_covers_the_transformed_area() {
+        let mut builder = PathBuilder::fill();
+        builder.move_to(point(px(0.), px(0.)));
+        builder.line_to(point(px(40.), px(0.)));
+        builder.curve_to(point(px(40.), px(20.)), point(px(60.), px(10.)));
+        builder.line_to(point(px(0.), px(20.)));
+        builder.close();
+        let path = builder.build().unwrap();
+
+        // A quarter turn around the origin maps (x, y) to (-y, x).
+        let quarter_turn = TransformationMatrix::unit().rotate(crate::radians(FRAC_PI_2));
+        let bounds = path.transformed(&quarter_turn).bin(1.).bounds();
+        let expected = Bounds::from_corners(point(-20., 0.), point(0., 50.));
+        for (actual, expected) in [
+            (bounds.origin.x.0, expected.origin.x),
+            (bounds.origin.y.0, expected.origin.y),
+            (bounds.right().0, expected.right()),
+            (bounds.bottom().0, expected.bottom()),
+        ] {
+            assert!(
+                (actual - expected).abs() <= 1.,
+                "{bounds:?} is not {expected:?}"
+            );
         }
     }
 

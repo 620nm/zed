@@ -123,7 +123,9 @@ impl Scene {
                 continue;
             };
             let pose = animation.transformation.at(elapsed);
-            sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
+            sprite.transformation = animation
+                .element_transformation
+                .compose(pose.into_matrix(animation.center, animation.scale_factor));
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
     }
@@ -534,9 +536,15 @@ impl Primitive {
 
     fn transformation(&self) -> TransformationMatrix {
         match self {
+            Primitive::Shadow(shadow) => shadow.transformation,
+            Primitive::Quad(quad) => quad.transformation,
+            Primitive::Underline(underline) => underline.transformation,
             Primitive::MonochromeSprite(sprite) => sprite.transformation,
             Primitive::SubpixelSprite(sprite) => sprite.transformation,
-            _ => TransformationMatrix::unit(),
+            Primitive::PolychromeSprite(sprite) => sprite.transformation,
+            Primitive::Path(_) | Primitive::Surface(_) | Primitive::NativeView(_) => {
+                TransformationMatrix::unit()
+            }
         }
     }
 
@@ -872,6 +880,8 @@ pub struct Quad {
     pub border_color: Hsla,
     pub corner_radii: Corners<ScaledPixels>,
     pub border_widths: Edges<ScaledPixels>,
+    pub transformation: TransformationMatrix,
+    pub pad: [u32; 2], // align to 16 bytes
 }
 
 impl From<Quad> for Primitive {
@@ -891,6 +901,7 @@ pub struct Underline {
     pub color: Hsla,
     pub thickness: ScaledPixels,
     pub wavy: PaddedBool32,
+    pub transformation: TransformationMatrix,
 }
 
 impl From<Underline> for Primitive {
@@ -913,6 +924,7 @@ pub struct Shadow {
     pub shape_corner_radii: Corners<ScaledPixels>,
     pub inset: PaddedBool32,
     pub pad: u32, // align to 8 bytes
+    pub transformation: TransformationMatrix,
 }
 
 impl From<Shadow> for Primitive {
@@ -1016,6 +1028,28 @@ impl TransformationMatrix {
         }
     }
 
+    /// The transformation that undoes this one, or `None` when this one collapses the
+    /// plane onto a line or a point, such as a scale of zero does.
+    pub(crate) fn inverse(&self) -> Option<Self> {
+        let [[xx, xy], [yx, yy]] = self.rotation_scale;
+        let determinant = xx * yy - xy * yx;
+        if determinant == 0. || !determinant.is_finite() {
+            return None;
+        }
+        let rotation_scale = [
+            [yy / determinant, -xy / determinant],
+            [-yx / determinant, xx / determinant],
+        ];
+        let [translate_x, translate_y] = self.translation;
+        Some(Self {
+            rotation_scale,
+            translation: [
+                -(rotation_scale[0][0] * translate_x + rotation_scale[0][1] * translate_y),
+                -(rotation_scale[1][0] * translate_x + rotation_scale[1][1] * translate_y),
+            ],
+        })
+    }
+
     /// The smallest bounds that contain `bounds` once it is transformed.
     pub(crate) fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
         if *self == Self::unit() {
@@ -1041,7 +1075,7 @@ impl TransformationMatrix {
         Bounds::from_corners(top_left, bottom_right)
     }
 
-    /// Apply transformation to a point, mainly useful for debugging
+    /// Apply the transformation to a point.
     pub fn apply(&self, point: Point<Pixels>) -> Point<Pixels> {
         let input = [point.x.0, point.y.0];
         let mut output = self.translation;
@@ -1099,6 +1133,7 @@ pub(crate) struct SpriteAnimation {
     transformation: TimedTransformation,
     center: Point<Pixels>,
     scale_factor: f32,
+    element_transformation: TransformationMatrix,
     base_color: Hsla,
     sprite_index: usize,
 }
@@ -1113,9 +1148,17 @@ impl SpriteAnimation {
             transformation,
             center,
             scale_factor,
+            element_transformation: TransformationMatrix::unit(),
             base_color: Hsla::default(),
             sprite_index: usize::MAX,
         }
+    }
+
+    /// Applies the animation within the transformation of the element the
+    /// sprite is painted in, which each pose is composed with.
+    pub(crate) fn within(mut self, element_transformation: TransformationMatrix) -> Self {
+        self.element_transformation = element_transformation;
+        self
     }
 }
 
@@ -1156,6 +1199,7 @@ pub struct PolychromeSprite {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
+    pub transformation: TransformationMatrix,
 }
 
 impl From<PolychromeSprite> for Primitive {
@@ -1344,6 +1388,7 @@ mod tests {
             color: Hsla::default(),
             thickness: ScaledPixels(1.),
             wavy: false.into(),
+            transformation: TransformationMatrix::unit(),
         }
     }
 

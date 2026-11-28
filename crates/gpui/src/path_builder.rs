@@ -8,7 +8,7 @@ use lyon_path::{ArcFlags, Event, Polygon};
 pub use lyon_path::math::Transform;
 pub use lyon_path::{FillRule, LineCap, LineJoin};
 
-use crate::{PathCurve, PathTiles, Pixels, Point, point, px};
+use crate::{PathCurve, PathTiles, Pixels, Point, TransformationMatrix, point, px};
 use std::sync::Arc;
 
 /// Style of the PathBuilder
@@ -400,6 +400,45 @@ impl Path {
 
     pub(crate) fn even_odd(&self) -> bool {
         self.even_odd
+    }
+
+    /// The path with `transformation` applied to its points.
+    pub(crate) fn transformed(&self, transformation: &TransformationMatrix) -> Self {
+        let transform = |position: Point<f32>| {
+            let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
+            let [translate_x, translate_y] = transformation.translation;
+            point(
+                xx * position.x + xy * position.y + translate_x,
+                yx * position.x + yy * position.y + translate_y,
+            )
+        };
+        let mut curves = Vec::with_capacity(self.curves.len());
+        for curve in self.curves.iter() {
+            // Curves are stored pointing down, so `sign` says which end the contour
+            // came from, which the winding of the transformed curves depends on.
+            let (from, to) = if curve.sign > 0. {
+                (curve.p0, curve.p1)
+            } else {
+                (curve.p1, curve.p0)
+            };
+            let (from, to) = (transform(from), transform(to));
+            if curve.a == point(0., 0.) {
+                if from != to {
+                    curves.push(PathCurve::line(from, to));
+                }
+            } else {
+                // Rotating a monotone curve can make it non-monotone, so it's split again.
+                let ctrl = transform(point(
+                    curve.p0.x + curve.b.x / 2.,
+                    curve.p0.y + curve.b.y / 2.,
+                ));
+                PathCurve::push_monotone(&mut curves, from, ctrl, to);
+            }
+        }
+        Self {
+            curves: curves.into(),
+            even_odd: self.even_odd,
+        }
     }
 
     /// Bin the curves into tiles in device pixels, for painting at the given

@@ -315,6 +315,8 @@ fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
                 border_color: Default::default(),
                 corner_radii: Default::default(),
                 border_widths: Default::default(),
+                transformation: TransformationMatrix::unit(),
+                pad: [0; 2],
             }),
             Kind::Shadow => scene.insert_primitive(gpui::Shadow {
                 order: 0,
@@ -327,6 +329,7 @@ fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
                 shape_corner_radii: Corners::all(gpui::ScaledPixels(4.)),
                 inset: false.into(),
                 pad: 0,
+                transformation: TransformationMatrix::unit(),
             }),
             Kind::Underline => scene.insert_primitive(gpui::Underline {
                 order: 0,
@@ -336,6 +339,7 @@ fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
                 color: rectangle.color,
                 thickness: bounds.size.height.min(gpui::ScaledPixels(4.)),
                 wavy: Default::default(),
+                transformation: TransformationMatrix::unit(),
             }),
             Kind::Path { painted, .. } => scene.insert_primitive(painted.clone()),
             Kind::Text(text) => {

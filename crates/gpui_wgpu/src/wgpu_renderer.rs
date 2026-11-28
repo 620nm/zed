@@ -2683,13 +2683,18 @@ impl RenderingParameters {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use gpui::{
+        AtlasKey, AtlasTile, DevicePixels, ImageId, PlatformHeadlessRenderer, Radians,
+        RenderImageParams, ScaledPixels, Scene,
+    };
     use gpui::{
         BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
         PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-        Underline, linear_color_stop, linear_gradient,
+        TransformationMatrix, Underline, linear_color_stop, linear_gradient,
     };
     #[cfg(target_os = "linux")]
-    use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+    use std::borrow::Cow;
 
     #[cfg(target_os = "linux")]
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
@@ -2720,6 +2725,8 @@ mod tests {
             border_color: color,
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
+            transformation: TransformationMatrix::unit(),
+            pad: [0; 2],
         }
     }
 
@@ -2759,6 +2766,165 @@ mod tests {
         assert_pixel(&image, 24, 16, RED);
         assert_pixel(&image, 40, 16, BLUE);
         assert_pixel(&image, 56, 16, BLUE);
+        Ok(())
+    }
+
+    /// Rotates clockwise by `angle` around (`x`, `y`).
+    #[cfg(target_os = "linux")]
+    fn rotation_around(x: f32, y: f32, angle: f32) -> TransformationMatrix {
+        TransformationMatrix::unit()
+            .translate(Point {
+                x: ScaledPixels::from(x),
+                y: ScaledPixels::from(y),
+            })
+            .rotate(Radians(angle))
+            .translate(Point {
+                x: ScaledPixels::from(-x),
+                y: ScaledPixels::from(-y),
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_draws_transformed_quads() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        // An opaque quad is drawn by the opaque pass, which a transformed quad painted
+        // over it must not fall behind.
+        let background = solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue());
+        scene.insert_primitive(background);
+        scene.insert_primitive(Quad {
+            content_mask: background.content_mask,
+            transformation: rotation_around(32.0, 32.0, std::f32::consts::FRAC_PI_4),
+            ..solid_quad(22.0, 22.0, 20.0, 20.0, gpui::red())
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        assert_pixel(&image, 32, 32, RED);
+        // The rotated square's corners point along the axes, 14 pixels from its center,
+        // and its unrotated corners are left uncovered.
+        assert_pixel(&image, 44, 32, RED);
+        assert_pixel(&image, 32, 20, RED);
+        assert_pixel(&image, 23, 23, BLUE);
+        assert_pixel(&image, 40, 40, BLUE);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_clips_transformed_quads_in_window_coordinates() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        let mask = Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 32.0.into(),
+                height: 64.0.into(),
+            },
+        };
+        // Twice the size, around its center, the quad would cover the whole viewport,
+        // but its content mask leaves only the left half.
+        scene.insert_primitive(Quad {
+            content_mask: ContentMask { bounds: mask },
+            transformation: TransformationMatrix::unit()
+                .translate(Point {
+                    x: ScaledPixels::from(32.0),
+                    y: ScaledPixels::from(32.0),
+                })
+                .scale(Size {
+                    width: 2.0,
+                    height: 2.0,
+                })
+                .translate(Point {
+                    x: ScaledPixels::from(-32.0),
+                    y: ScaledPixels::from(-32.0),
+                }),
+            ..solid_quad(16.0, 16.0, 32.0, 32.0, gpui::red())
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        assert_pixel(&image, 2, 2, RED);
+        assert_pixel(&image, 30, 60, RED);
+        assert_pixel(&image, 34, 32, BLACK);
+        assert_pixel(&image, 62, 2, BLACK);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_keeps_transformed_images_within_their_tile() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let atlas = renderer.sprite_atlas();
+        let insert_image = |id: usize, pixel: [u8; 4]| -> anyhow::Result<AtlasTile> {
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            });
+            atlas
+                .get_or_insert_with(key, &mut || {
+                    Ok(Some((device_size(8, 8), Cow::Owned(pixel.repeat(64)))))
+                })?
+                .context("the image should be inserted")
+        };
+        let tile = insert_image(0, [0, 255, 0, 255])?;
+        // A neighbor in the atlas, which a sample beyond the first image's tile would pick up.
+        insert_image(1, [255, 255, 255, 255])?;
+
+        let viewport = Bounds {
+            origin: Point::default(),
+            size: Size {
+                width: 64.0.into(),
+                height: 64.0.into(),
+            },
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds: Bounds {
+                origin: Point {
+                    x: 28.0.into(),
+                    y: 28.0.into(),
+                },
+                size: Size {
+                    width: 8.0.into(),
+                    height: 8.0.into(),
+                },
+            },
+            content_mask: ContentMask { bounds: viewport },
+            corner_radii: Corners::default(),
+            transformation: rotation_around(32.0, 32.0, std::f32::consts::FRAC_PI_4)
+                .translate(Point {
+                    x: ScaledPixels::from(32.0),
+                    y: ScaledPixels::from(32.0),
+                })
+                .scale(Size {
+                    width: 4.0,
+                    height: 4.0,
+                })
+                .translate(Point {
+                    x: ScaledPixels::from(-32.0),
+                    y: ScaledPixels::from(-32.0),
+                }),
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        assert_pixel(&image, 32, 32, GREEN);
+        // About a pixel inside the edge, a quarter of a texel from the tile's border.
+        assert_pixel(&image, 42, 42, GREEN);
+        assert_pixel(&image, 21, 21, GREEN);
+        assert_pixel(&image, 52, 52, BLACK);
+        assert_pixel(&image, 30, 56, BLACK);
         Ok(())
     }
 
@@ -3362,15 +3528,15 @@ mod tests {
 
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
-        assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
-        assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<Quad>(), 48 * 4);
+        assert_eq!(std::mem::size_of::<Shadow>(), 34 * 4);
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
         assert_eq!(std::mem::size_of::<PathCurve>(), 10 * 4);
         assert_eq!(std::mem::size_of::<PathPaint>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
+        assert_eq!(std::mem::size_of::<Underline>(), 22 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
+        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 30 * 4);
     }
 
     #[test]
@@ -3440,6 +3606,11 @@ mod tests {
                 bottom: 32.0.into(),
                 left: 33.0.into(),
             },
+            transformation: TransformationMatrix {
+                rotation_scale: [[34.0, 35.0], [36.0, 37.0]],
+                translation: [38.0, 39.0],
+            },
+            pad: [40, 41],
         };
 
         let bytes = unsafe { WgpuRendererCore::instance_bytes(std::slice::from_ref(&quad)) };
@@ -3487,6 +3658,14 @@ mod tests {
                 31.0_f32.to_bits(),
                 32.0_f32.to_bits(),
                 33.0_f32.to_bits(),
+                34.0_f32.to_bits(),
+                35.0_f32.to_bits(),
+                36.0_f32.to_bits(),
+                37.0_f32.to_bits(),
+                38.0_f32.to_bits(),
+                39.0_f32.to_bits(),
+                40,
+                41,
             ]
         );
     }
