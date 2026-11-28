@@ -791,6 +791,9 @@ impl PlatformWindow for WebWindow {
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
         self.inner.ime_mirror.apply_configuration(&configuration);
+        // Switching to or from the password input leaves the mirror empty
+        // until it syncs.
+        ImeMirror::schedule_sync(&self.inner);
     }
 
     fn show_soft_keyboard(&self) {

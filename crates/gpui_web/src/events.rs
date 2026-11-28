@@ -236,7 +236,7 @@ impl WebWindowInner {
         event_name: &'static str,
         handler: impl FnMut(JsValue) + 'static,
     ) -> EventListenerHandle {
-        EventListenerHandle::add(self.ime_mirror.event_target(), event_name, handler)
+        EventListenerHandle::add(self.ime_mirror.listener_target(), event_name, handler)
     }
 
     fn listen_non_passive(
@@ -856,7 +856,7 @@ impl WebWindowInner {
                 let event: web_sys::KeyboardEvent = event.unchecked_into();
                 let at_input = event
                     .target()
-                    .is_some_and(|target| target == *this.ime_mirror.event_target());
+                    .is_some_and(|target| this.ime_mirror.is_element(&target));
                 if !at_input && this.keys_down.borrow().contains(&event.code()) {
                     this.dispatch_key_up(&event);
                 }

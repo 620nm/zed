@@ -4,9 +4,11 @@
 //! autocorrect, and suggestions mean by inspecting the focused editable
 //! element's value and selection. This module owns that element and keeps a
 //! window of the document's text mirrored into it, so IME edits arrive as
-//! interpretable events instead of operations against an empty field.
+//! interpretable events instead of operations against an empty field. While
+//! the focused input is secret, an `<input type="password">` takes the
+//! textarea's place.
 //!
-//! The element's value and selection are only ever written by [`sync`],
+//! The focused element's value and selection are only ever written by [`sync`],
 //! reached through [`ImeMirror::schedule_sync`]: every write is observed by
 //! the IME and makes the browser restart the IME's input connection, so
 //! writes must be coalesced to at most one per browser event-loop turn,
@@ -54,7 +56,17 @@ const MIN_EDGE_CHARS: usize = 64;
 /// module; other code interacts through read accessors, focus and
 /// virtual-keyboard control, and [`ImeMirror::schedule_sync`].
 pub(crate) struct ImeMirror {
-    element: web_sys::HtmlTextAreaElement,
+    /// Holds both editable elements. Input listeners are attached here, where
+    /// the events of whichever element is focused bubble up to them.
+    container: web_sys::HtmlElement,
+    text_area: web_sys::HtmlTextAreaElement,
+    /// Replaces the text area while the focused input is secret. Browsers
+    /// tell IMEs and software keyboards that a field is a password only for
+    /// this element type: Chromium's password text input type and WebKit's
+    /// secure text entry depend on it, not on any attribute or style.
+    password: web_sys::HtmlInputElement,
+    /// Whether `password` is the element in use.
+    secret: Cell<bool>,
     /// The mirror text most recently synced to (or observed in) the hidden
     /// element. `input` events diff the element's new value against this to
     /// recover what edit the IME performed.
@@ -83,47 +95,128 @@ pub(crate) struct ImeMirror {
     selection_import_rejected: Cell<bool>,
 }
 
+/// One of the mirror's editable elements. Text areas and inputs offer the
+/// same value and selection operations, but through separate DOM interfaces.
+#[derive(Clone, Copy)]
+enum Editable<'a> {
+    TextArea(&'a web_sys::HtmlTextAreaElement),
+    Password(&'a web_sys::HtmlInputElement),
+}
+
+impl<'a> Editable<'a> {
+    fn element(self) -> &'a web_sys::HtmlElement {
+        match self {
+            Editable::TextArea(element) => element,
+            Editable::Password(element) => element,
+        }
+    }
+
+    fn value(self) -> String {
+        match self {
+            Editable::TextArea(element) => element.value(),
+            Editable::Password(element) => element.value(),
+        }
+    }
+
+    fn set_value(self, value: &str) {
+        match self {
+            Editable::TextArea(element) => element.set_value(value),
+            Editable::Password(element) => element.set_value(value),
+        }
+    }
+
+    fn selection_start(self) -> Option<u32> {
+        match self {
+            Editable::TextArea(element) => element.selection_start(),
+            Editable::Password(element) => element.selection_start(),
+        }
+        .ok()
+        .flatten()
+    }
+
+    fn selection_end(self) -> Option<u32> {
+        match self {
+            Editable::TextArea(element) => element.selection_end(),
+            Editable::Password(element) => element.selection_end(),
+        }
+        .ok()
+        .flatten()
+    }
+
+    fn set_selection_range(self, start: u32, end: u32) -> Result<(), wasm_bindgen::JsValue> {
+        match self {
+            Editable::TextArea(element) => element.set_selection_range(start, end),
+            Editable::Password(element) => element.set_selection_range(start, end),
+        }
+    }
+}
+
 impl ImeMirror {
     pub(crate) fn new(
         document: &web_sys::Document,
         body: &web_sys::HtmlElement,
         touch_input: bool,
     ) -> anyhow::Result<Self> {
+        let container: web_sys::HtmlElement = document
+            .create_element("div")
+            .map_err(|e| anyhow::anyhow!("Failed to create div element: {e:?}"))?
+            .dyn_into()
+            .map_err(|e| anyhow::anyhow!("Created element is not an HTML element: {e:?}"))?;
         // A textarea rather than an input: single-line inputs silently strip
         // newlines from assigned values, which would make the mirror text
-        // disagree with what was written into it.
-        let element: web_sys::HtmlTextAreaElement = document
+        // disagree with what was written into it. The password input strips
+        // them too, but a secret is a single line.
+        let text_area: web_sys::HtmlTextAreaElement = document
             .create_element("textarea")
             .map_err(|e| anyhow::anyhow!("Failed to create textarea element: {e:?}"))?
             .dyn_into()
             .map_err(|e| anyhow::anyhow!("Created element is not a textarea: {e:?}"))?;
-        let style = element.style();
-        style.set_property("position", "fixed").ok();
-        style.set_property("top", "0").ok();
-        style.set_property("left", "0").ok();
-        style.set_property("width", "1px").ok();
-        style.set_property("height", "1px").ok();
-        style.set_property("opacity", "0").ok();
-        // Android Chrome zooms the visual viewport onto a focused text input
-        // whose font is smaller than 16px; with page zoom disabled the user
-        // can never zoom back out, so keep the hidden IME input at 16px.
-        style.set_property("font-size", "16px").ok();
-        body.append_child(&element)
-            .map_err(|e| anyhow::anyhow!("Failed to append input to body: {e:?}"))?;
-        Self::focus_element(&element);
-        // The element must stay focused to receive hardware-key and IME
-        // events, but on touch-first devices a focused *editable* element
-        // invites the browser to summon the virtual keyboard on the next
-        // user gesture — including a scroll. Suppress the virtual keyboard
-        // until an editable tap, without disabling hardware IME composition.
-        if touch_input {
-            element
-                .set_attribute("inputmode", "none")
-                .map_err(|error| anyhow::anyhow!("Failed to configure input mode: {error:?}"))?;
+        let password: web_sys::HtmlInputElement = document
+            .create_element("input")
+            .map_err(|e| anyhow::anyhow!("Failed to create input element: {e:?}"))?
+            .dyn_into()
+            .map_err(|e| anyhow::anyhow!("Created element is not an input: {e:?}"))?;
+        password.set_type("password");
+        // An unused password field would still be found by password managers
+        // and form heuristics, so it stays out of the page until needed.
+        password.set_hidden(true);
+        for element in [&*text_area, &*password] {
+            let style = element.style();
+            style.set_property("position", "fixed").ok();
+            style.set_property("top", "0").ok();
+            style.set_property("left", "0").ok();
+            style.set_property("width", "1px").ok();
+            style.set_property("height", "1px").ok();
+            style.set_property("opacity", "0").ok();
+            // Android Chrome zooms the visual viewport onto a focused text input
+            // whose font is smaller than 16px; with page zoom disabled the user
+            // can never zoom back out, so keep the hidden IME input at 16px.
+            style.set_property("font-size", "16px").ok();
+            container
+                .append_child(element)
+                .map_err(|e| anyhow::anyhow!("Failed to append input to container: {e:?}"))?;
+            // The element must stay focused to receive hardware-key and IME
+            // events, but on touch-first devices a focused *editable* element
+            // invites the browser to summon the virtual keyboard on the next
+            // user gesture — including a scroll. Suppress the virtual keyboard
+            // until an editable tap, without disabling hardware IME composition.
+            if touch_input {
+                element
+                    .set_attribute("inputmode", "none")
+                    .map_err(|error| {
+                        anyhow::anyhow!("Failed to configure input mode: {error:?}")
+                    })?;
+            }
         }
+        body.append_child(&container)
+            .map_err(|e| anyhow::anyhow!("Failed to append input to body: {e:?}"))?;
+        Self::focus_element(&text_area);
 
         let this = Self {
-            element,
+            container,
+            text_area,
+            password,
+            secret: Cell::new(false),
             text: RefCell::new(String::new()),
             selection: Cell::new((0, 0)),
             window_hint: Cell::new(0),
@@ -138,30 +231,13 @@ impl ImeMirror {
     }
 
     /// Maps a [`TextInputConfiguration`] onto the element's text-assistance
-    /// attributes. Callers must only invoke this on actual configuration
-    /// changes (GPUI diffs before forwarding): mutating the focused element
-    /// can restart the IME's input connection.
+    /// attributes, and switches between the text area and the password input
+    /// when the input's secrecy changes. Callers must only invoke this on
+    /// actual configuration changes (GPUI diffs before forwarding): mutating
+    /// the focused element can restart the IME's input connection. After a
+    /// switch the new element is empty until the next sync.
     pub(crate) fn apply_configuration(&self, configuration: &TextInputConfiguration) {
-        let element: &web_sys::Element = self.element.as_ref();
-        self.element.set_spellcheck(configuration.suggestions);
         let on_off = |enabled: bool| if enabled { "on" } else { "off" };
-        element
-            .set_attribute("autocomplete", on_off(configuration.suggestions))
-            .ok();
-        element
-            .set_attribute("autocorrect", on_off(configuration.autocorrect))
-            .ok();
-        element
-            .set_attribute(
-                "autocapitalize",
-                match configuration.autocapitalize {
-                    Autocapitalize::None => "off",
-                    Autocapitalize::Words => "words",
-                    Autocapitalize::Sentences => "sentences",
-                    Autocapitalize::Characters => "characters",
-                },
-            )
-            .ok();
         let enter_key_hint = match configuration.input_action {
             TextInputAction::Unspecified => None,
             TextInputAction::Enter => Some("enter"),
@@ -172,21 +248,77 @@ impl ImeMirror {
             TextInputAction::Search => Some("search"),
             TextInputAction::Send => Some("send"),
         };
-        match enter_key_hint {
-            Some(hint) => element.set_attribute("enterkeyhint", hint).ok(),
-            None => element.remove_attribute("enterkeyhint").ok(),
-        };
+        for element in self.elements() {
+            element.set_spellcheck(configuration.suggestions);
+            element
+                .set_attribute("autocomplete", on_off(configuration.suggestions))
+                .ok();
+            element
+                .set_attribute("autocorrect", on_off(configuration.autocorrect))
+                .ok();
+            element
+                .set_attribute(
+                    "autocapitalize",
+                    match configuration.autocapitalize {
+                        Autocapitalize::None => "off",
+                        Autocapitalize::Words => "words",
+                        Autocapitalize::Sentences => "sentences",
+                        Autocapitalize::Characters => "characters",
+                    },
+                )
+                .ok();
+            match enter_key_hint {
+                Some(hint) => element.set_attribute("enterkeyhint", hint).ok(),
+                None => element.remove_attribute("enterkeyhint").ok(),
+            };
+        }
+
+        if self.secret.get() != configuration.secret {
+            let was_focused = self.is_focused();
+            let previous = self.editable();
+            self.secret.set(configuration.secret);
+            self.element().set_hidden(false);
+            if was_focused {
+                Self::focus_element(self.element());
+            }
+            // Clear the element only once it has lost focus, so the IME never
+            // observes the write, and leave no text of a secret input behind.
+            previous.set_value("");
+            previous.element().set_hidden(true);
+            self.text.borrow_mut().clear();
+            self.selection.set((0, 0));
+        }
     }
 
-    pub(crate) fn event_target(&self) -> &web_sys::EventTarget {
-        self.element.as_ref()
+    /// The element IMEs currently edit.
+    fn editable(&self) -> Editable<'_> {
+        if self.secret.get() {
+            Editable::Password(&self.password)
+        } else {
+            Editable::TextArea(&self.text_area)
+        }
+    }
+
+    fn element(&self) -> &web_sys::HtmlElement {
+        self.editable().element()
+    }
+
+    fn elements(&self) -> [&web_sys::HtmlElement; 2] {
+        [&self.text_area, &self.password]
+    }
+
+    /// Where listeners for the editable elements' events are attached. The
+    /// events bubble here from whichever element is in use, so this is never
+    /// an event's target.
+    pub(crate) fn listener_target(&self) -> &web_sys::EventTarget {
+        self.container.as_ref()
     }
 
     pub(crate) fn focus(&self) {
-        Self::focus_element(&self.element);
+        Self::focus_element(self.element());
     }
 
-    fn focus_element(element: &web_sys::HtmlTextAreaElement) {
+    fn focus_element(element: &web_sys::HtmlElement) {
         // The hidden mirror is not a scroll target: revealing its caret can
         // pan Android Chrome's visual viewport when the keyboard opens.
         let options = web_sys::FocusOptions::new();
@@ -197,7 +329,7 @@ impl ImeMirror {
     }
 
     pub(crate) fn is_focused(&self) -> bool {
-        let element: &web_sys::Element = self.element.as_ref();
+        let element: &web_sys::Element = self.element().as_ref();
         web_sys::window()
             .and_then(|window| window.document())
             .and_then(|document| document.active_element())
@@ -205,15 +337,16 @@ impl ImeMirror {
     }
 
     pub(crate) fn blur(&self) {
-        self.element.blur().ok();
+        self.element().blur().ok();
     }
 
     pub(crate) fn virtual_keyboard_enabled(&self) -> bool {
-        self.element.get_attribute("inputmode").as_deref() != Some("none")
+        self.element().get_attribute("inputmode").as_deref() != Some("none")
     }
 
     pub(crate) fn set_read_only(&self, read_only: bool) {
-        self.element.set_read_only(read_only);
+        self.text_area.set_read_only(read_only);
+        self.password.set_read_only(read_only);
     }
 
     /// Points assistive technology at the element that stands in for GPUI's
@@ -221,25 +354,35 @@ impl ImeMirror {
     /// it keeps receiving keyboard input, so without this, screen readers
     /// would only ever announce a text field.
     pub(crate) fn set_active_descendant(&self, element_id: Option<&str>) {
-        let element: &web_sys::Element = self.element.as_ref();
-        if element.get_attribute("aria-activedescendant").as_deref() == element_id {
-            return;
-        }
-        let result = match element_id {
-            Some(element_id) => element.set_attribute("aria-activedescendant", element_id),
-            None => element.remove_attribute("aria-activedescendant"),
-        };
-        if let Err(error) = result {
-            log::warn!("Failed to set the active descendant: {error:?}");
+        for element in self.elements() {
+            if element.get_attribute("aria-activedescendant").as_deref() == element_id {
+                continue;
+            }
+            let result = match element_id {
+                Some(element_id) => element.set_attribute("aria-activedescendant", element_id),
+                None => element.remove_attribute("aria-activedescendant"),
+            };
+            if let Err(error) = result {
+                log::warn!("Failed to set the active descendant: {error:?}");
+            }
         }
     }
 
+    /// Whether `target` is one of the editable elements.
+    pub(crate) fn is_element(&self, target: &web_sys::EventTarget) -> bool {
+        self.elements().into_iter().any(|element| {
+            let element: &web_sys::EventTarget = element.as_ref();
+            element == target
+        })
+    }
+
     pub(crate) fn set_virtual_keyboard_enabled(&self, enabled: bool) {
-        if let Err(error) = self
-            .element
-            .set_attribute("inputmode", if enabled { "text" } else { "none" })
-        {
-            log::warn!("Failed to configure input mode: {error:?}");
+        for element in self.elements() {
+            if let Err(error) =
+                element.set_attribute("inputmode", if enabled { "text" } else { "none" })
+            {
+                log::warn!("Failed to configure input mode: {error:?}");
+            }
         }
     }
 
@@ -249,34 +392,37 @@ impl ImeMirror {
     /// lines up with the given bounds however the element has scrolled its
     /// own text.
     pub(crate) fn set_caret_bounds(&self, bounds: Bounds<Pixels>) {
-        let style = self.element.style();
-        for (property, value) in [
-            ("left", bounds.origin.x),
-            ("top", bounds.origin.y),
-            ("height", bounds.size.height),
-            ("line-height", bounds.size.height),
-        ] {
-            if let Err(error) = style.set_property(property, &format!("{}px", f32::from(value))) {
-                log::warn!("Failed to position IME mirror: {error:?}");
+        for element in self.elements() {
+            let style = element.style();
+            for (property, value) in [
+                ("left", bounds.origin.x),
+                ("top", bounds.origin.y),
+                ("height", bounds.size.height),
+                ("line-height", bounds.size.height),
+            ] {
+                if let Err(error) = style.set_property(property, &format!("{}px", f32::from(value)))
+                {
+                    log::warn!("Failed to position IME mirror: {error:?}");
+                }
             }
         }
     }
 
     pub(crate) fn remove(&self) {
-        let element: &web_sys::Element = self.element.as_ref();
+        let element: &web_sys::Element = self.container.as_ref();
         element.remove();
     }
 
     pub(crate) fn value(&self) -> String {
-        self.element.value()
+        self.editable().value()
     }
 
     pub(crate) fn selection_start(&self) -> Option<u32> {
-        self.element.selection_start().ok().flatten()
+        self.editable().selection_start()
     }
 
     pub(crate) fn element_selection_end(&self) -> Option<u32> {
-        self.element.selection_end().ok().flatten()
+        self.editable().selection_end()
     }
 
     pub(crate) fn stored_text(&self) -> String {
@@ -293,14 +439,9 @@ impl ImeMirror {
     /// the element is already what the IME expects, and echoing a write
     /// back would restart the IME mid-gesture.
     pub(crate) fn adopt_element_state(&self) {
-        *self.text.borrow_mut() = self.element.value();
+        *self.text.borrow_mut() = self.value();
         let selection_start = self.selection_start().unwrap_or(0);
-        let selection_end = self
-            .element
-            .selection_end()
-            .ok()
-            .flatten()
-            .unwrap_or(selection_start);
+        let selection_end = self.element_selection_end().unwrap_or(selection_start);
         self.selection.set((selection_start, selection_end));
     }
 
@@ -380,7 +521,7 @@ impl ImeMirror {
             // growing its selection. The import reconciles the two sides and
             // schedules a fresh sync when it cannot adopt the move.
             if !mirror.selection_import_rejected.replace(false)
-                && *mirror.text.borrow() == mirror.element.value()
+                && *mirror.text.borrow() == mirror.editable().value()
             {
                 let live_start = mirror.selection_start().unwrap_or(0);
                 let live_end = mirror.element_selection_end().unwrap_or(live_start);
@@ -393,7 +534,7 @@ impl ImeMirror {
                 .flatten();
             let Some(selection) = selection else {
                 if !mirror.text.borrow().is_empty() {
-                    mirror.element.set_value("");
+                    mirror.editable().set_value("");
                     mirror.text.borrow_mut().clear();
                 }
                 mirror.selection.set((0, 0));
@@ -449,19 +590,19 @@ impl ImeMirror {
                 .unwrap_or_default();
             let window_start = adjusted.unwrap_or(window_range).start;
 
-            if *mirror.text.borrow() != text || mirror.element.value() != text {
-                mirror.element.set_value(&text);
+            if *mirror.text.borrow() != text || mirror.editable().value() != text {
+                mirror.editable().set_value(&text);
                 *mirror.text.borrow_mut() = text;
             }
 
             mirror.window_hint.set(window_start);
             let selection_start = selection.range.start.saturating_sub(window_start) as u32;
             let selection_end = selection.range.end.saturating_sub(window_start) as u32;
-            if mirror.element.selection_start().ok().flatten() != Some(selection_start)
-                || mirror.element.selection_end().ok().flatten() != Some(selection_end)
+            if mirror.editable().selection_start() != Some(selection_start)
+                || mirror.editable().selection_end() != Some(selection_end)
             {
                 mirror
-                    .element
+                    .editable()
                     .set_selection_range(selection_start, selection_end)
                     .ok();
             }
@@ -469,8 +610,8 @@ impl ImeMirror {
             // values: the browser clamps out-of-bounds positions, and a
             // stored selection the element doesn't actually have would
             // corrupt the next diff.
-            let actual_start = mirror.element.selection_start().ok().flatten();
-            let actual_end = mirror.element.selection_end().ok().flatten();
+            let actual_start = mirror.editable().selection_start();
+            let actual_end = mirror.editable().selection_end();
             mirror.selection.set((
                 actual_start.unwrap_or(selection_start),
                 actual_end.unwrap_or(selection_end),
@@ -495,7 +636,7 @@ fn move_selection_within_window(
     let mirror = &window.ime_mirror;
     let stored_text = mirror.text.borrow().clone();
     let stored_length = stored_text.encode_utf16().count();
-    if stored_length == 0 || mirror.element.value() != stored_text {
+    if stored_length == 0 || mirror.editable().value() != stored_text {
         return false;
     }
     let window_start = mirror.window_hint.get();
@@ -552,11 +693,11 @@ fn move_selection_within_window(
     }
 
     mirror
-        .element
+        .editable()
         .set_selection_range(selection_start as u32, selection_end as u32)
         .ok();
-    let actual_start = mirror.element.selection_start().ok().flatten();
-    let actual_end = mirror.element.selection_end().ok().flatten();
+    let actual_start = mirror.editable().selection_start();
+    let actual_end = mirror.editable().selection_end();
     if actual_start != Some(selection_start as u32) || actual_end != Some(selection_end as u32) {
         return false;
     }
@@ -587,8 +728,8 @@ fn is_consistent(
         return false;
     }
     // The element's real selection must match what we believe it is.
-    if mirror.element.selection_start().ok().flatten() != Some(element_selection_start as u32)
-        || mirror.element.selection_end().ok().flatten() != Some(element_selection_end as u32)
+    if mirror.editable().selection_start() != Some(element_selection_start as u32)
+        || mirror.editable().selection_end() != Some(element_selection_end as u32)
     {
         return false;
     }
@@ -647,7 +788,7 @@ fn is_consistent(
     if document_text != stored_text {
         return false;
     }
-    if mirror.element.value() != stored_text {
+    if mirror.editable().value() != stored_text {
         return false;
     }
     // The element selection corresponds to the app selection end too?

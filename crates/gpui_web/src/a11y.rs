@@ -222,7 +222,7 @@ impl WebA11y {
         // on purpose, e.g. to dismiss a software keyboard, it stays blurred.
         let came_from_ime_mirror = event
             .related_target()
-            .is_some_and(|related_target| &related_target == window.ime_mirror.event_target());
+            .is_some_and(|related_target| window.ime_mirror.is_element(&related_target));
         if came_from_ime_mirror {
             window.ime_mirror.set_active_descendant(Some(&target.id()));
             window.focus_ime_mirror();
