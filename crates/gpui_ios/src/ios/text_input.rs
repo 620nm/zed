@@ -256,6 +256,8 @@ define_class!(
                 TextInputAction::Send => UIReturnKeyType::Send,
             }
         }
+        #[unsafe(method(isSecureTextEntry))]
+        fn is_secure_text_entry(&self) -> bool { self.ivars().configuration.borrow().secret }
     }
 
     unsafe impl UITextInput for TextInputView {
@@ -882,6 +884,7 @@ pub(super) mod tests {
             autocapitalize: Autocapitalize::Sentences,
             suggestions: true,
             input_action: TextInputAction::Search,
+            secret: true,
         });
         assert_eq!(view.autocorrectionType(), UITextAutocorrectionType::Yes);
         assert_eq!(
@@ -890,6 +893,7 @@ pub(super) mod tests {
         );
         assert_eq!(view.spellCheckingType(), UITextSpellCheckingType::Yes);
         assert_eq!(view.returnKeyType(), UIReturnKeyType::Search);
+        assert!(view.isSecureTextEntry());
         view.set_keyboard_visible(false);
         view.reconcile_text_input(sel!(reconcileTextInput));
         assert!(!view.canBecomeFirstResponder());
