@@ -108,8 +108,8 @@ use gpui::{
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchEvent, TouchId, TouchPhase,
-    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
+    ScrollEvent, ScrollSource, SharedString, Size, TextInputConfiguration, TouchEvent, TouchId,
+    TouchPhase, WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -193,6 +193,19 @@ fn set_ime_cursor_rectangle_after_done(
         update_ime_cursor_rectangle(text_input, last_ime_cursor_rectangle, bounds);
     } else {
         set_ime_cursor_rectangle(text_input, ImeCursorRectangle::from(bounds));
+    }
+}
+
+pub(crate) fn ime_content_type(
+    configuration: &TextInputConfiguration,
+) -> (ContentHint, ContentPurpose) {
+    if configuration.secret {
+        (
+            ContentHint::SensitiveData | ContentHint::HiddenText,
+            ContentPurpose::Password,
+        )
+    } else {
+        (ContentHint::None, ContentPurpose::Normal)
     }
 }
 
@@ -796,10 +809,11 @@ impl WaylandClientStatePtr {
         };
 
         text_input.enable();
-        text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
+        let mut configuration = TextInputConfiguration::default();
         let mut cursor_rectangle = None;
         if let Some(window) = state.keyboard_focused_window.clone() {
             drop(state);
+            configuration = window.text_input_configuration();
             if let Some(area) = window.get_ime_area() {
                 let area = ImeCursorRectangle::from(area);
                 set_ime_cursor_rectangle(&text_input, area);
@@ -807,6 +821,8 @@ impl WaylandClientStatePtr {
             }
             state = client.borrow_mut();
         }
+        let (hint, purpose) = ime_content_type(&configuration);
+        text_input.set_content_type(hint, purpose);
         text_input.commit();
         state.last_ime_cursor_rectangle = cursor_rectangle;
         state.text_input = Some(text_input);
@@ -3805,5 +3821,23 @@ mod tests {
         );
         assert!(touch.handle_up(0).is_none());
         assert!(touch.handle_cancel().is_empty());
+    }
+
+    #[test]
+    fn secret_text_input_requests_password_content_type() {
+        assert_eq!(
+            ime_content_type(&TextInputConfiguration::default()),
+            (ContentHint::None, ContentPurpose::Normal)
+        );
+        assert_eq!(
+            ime_content_type(&TextInputConfiguration {
+                secret: true,
+                ..Default::default()
+            }),
+            (
+                ContentHint::SensitiveData | ContentHint::HiddenText,
+                ContentPurpose::Password
+            )
+        );
     }
 }
