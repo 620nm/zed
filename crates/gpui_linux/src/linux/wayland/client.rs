@@ -1712,6 +1712,14 @@ pub(crate) fn get_window(
     state.windows.get(surface_id).cloned()
 }
 
+/// The input method state to request for a window, or `None` if it already has it.
+pub(crate) fn ime_enabled_change(
+    accepts_text_input: bool,
+    ime_enabled: Option<bool>,
+) -> Option<bool> {
+    (Some(accepts_text_input) != ime_enabled).then_some(accepts_text_input)
+}
+
 impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -2274,9 +2282,16 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         let client = this.get_client();
         let mut state = client.borrow_mut();
         match event {
-            zwp_text_input_v3::Event::Enter { .. } => {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                // Nothing is enabled for the entered surface yet. Enabling the
+                // input method for a window that takes no text input would let
+                // it intercept keys, so ask the window.
+                state.ime_enabled = Some(false);
+                let window = get_window(&mut state, &surface.id());
                 drop(state);
-                this.enable_ime();
+                if let Some(window) = window {
+                    window.update_ime_enabled();
+                }
             }
             zwp_text_input_v3::Event::Leave { .. } => {
                 drop(state);
@@ -3375,6 +3390,18 @@ mod tests {
 
     fn ime_cursor_bounds(x: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(20.25)), size(px(1.0), px(18.75)))
+    }
+
+    #[test]
+    fn enables_ime_only_for_windows_that_accept_text_input() {
+        // Entering a surface leaves the input method disabled.
+        assert_eq!(ime_enabled_change(false, Some(false)), None);
+        assert_eq!(ime_enabled_change(true, Some(false)), Some(true));
+
+        assert_eq!(ime_enabled_change(false, Some(true)), Some(false));
+        assert_eq!(ime_enabled_change(true, Some(true)), None);
+        assert_eq!(ime_enabled_change(false, None), Some(false));
+        assert_eq!(ime_enabled_change(true, None), Some(true));
     }
 
     #[test]
