@@ -970,6 +970,20 @@ fn transform_bounds(
         .map(|value| px(value.0))
 }
 
+/// How many times larger than their size in device pixels glyphs and SVGs painted with
+/// `transformation` are rasterized, so that scaling them up doesn't magnify their pixels.
+/// It's rounded up to a quarter, so that a scale animation reuses a few rasterizations,
+/// and capped, so that a large scale doesn't fill the atlas.
+fn transformation_raster_scale(transformation: &TransformationMatrix) -> f32 {
+    const MAX_RASTER_SCALE: f32 = 4.;
+    let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
+    let scale = (xx * xx + yx * yx).sqrt().max((xy * xy + yy * yy).sqrt());
+    if scale.is_nan() || scale <= 1. {
+        return 1.;
+    }
+    ((scale * 4.).ceil() / 4.).min(MAX_RASTER_SCALE)
+}
+
 /// How the hitbox affects mouse behavior.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum HitboxBehavior {
@@ -5536,7 +5550,9 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
-        let scale_factor = self.scale_factor();
+        let transformation = self.scaled_element_transformation();
+        let raster_scale = transformation_raster_scale(&transformation);
+        let scale_factor = self.scale_factor() * raster_scale;
         let glyph_origin = origin.scale(scale_factor);
 
         let quantized_origin = Point::new(
@@ -5550,7 +5566,6 @@ impl Window {
             (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
         );
         let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
-        let transformation = self.scaled_element_transformation();
         // Subpixel antialiasing relies on the glyph lining up with the display's subpixels.
         let subpixel_rendering = transformation == TransformationMatrix::unit()
             && self.should_use_subpixel_rendering(font_id, font_size);
@@ -5578,7 +5593,8 @@ impl Window {
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
-            };
+            }
+            .map(|value| ScaledPixels(value.0 / raster_scale));
             let content_mask = self.snapped_content_mask();
             let local_content_mask = self.snapped_local_content_mask();
 
@@ -5647,7 +5663,9 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let scale_factor = self.scale_factor();
+        let transformation = self.scaled_element_transformation();
+        let raster_scale = transformation_raster_scale(&transformation);
+        let scale_factor = self.scale_factor() * raster_scale;
         let glyph_origin = origin.scale(scale_factor);
         let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
         let params = RenderGlyphParams {
@@ -5674,7 +5692,8 @@ impl Window {
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
-            };
+            }
+            .map(|value| ScaledPixels(value.0 / raster_scale));
             let content_mask = self.snapped_content_mask();
             let opacity = self.element_opacity();
 
@@ -5687,7 +5706,7 @@ impl Window {
                 content_mask,
                 tile,
                 opacity,
-                transformation: self.scaled_element_transformation(),
+                transformation,
                 local_content_mask: self.snapped_local_content_mask(),
             });
         }
@@ -5725,12 +5744,15 @@ impl Window {
 
         let element_opacity = self.element_opacity();
         let bounds = self.snap_bounds(bounds);
+        let element_transformation = self.scaled_element_transformation();
+        let raster_scale =
+            SMOOTH_SVG_SCALE_FACTOR * transformation_raster_scale(&element_transformation);
 
         let params = RenderSvgParams {
             path,
-            size: bounds.size.map(|pixels| {
-                DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32)
-            }),
+            size: bounds
+                .size
+                .map(|pixels| DevicePixels::from((pixels.0 * raster_scale).ceil() as i32)),
         };
 
         let Some(tile) =
@@ -5749,19 +5771,18 @@ impl Window {
         let svg_bounds = Bounds {
             origin: bounds.center()
                 - Point::new(
-                    ScaledPixels(tile.bounds.size.width.0 as f32 / SMOOTH_SVG_SCALE_FACTOR / 2.),
-                    ScaledPixels(tile.bounds.size.height.0 as f32 / SMOOTH_SVG_SCALE_FACTOR / 2.),
+                    ScaledPixels(tile.bounds.size.width.0 as f32 / raster_scale / 2.),
+                    ScaledPixels(tile.bounds.size.height.0 as f32 / raster_scale / 2.),
                 ),
             size: tile
                 .bounds
                 .size
-                .map(|value| ScaledPixels(value.0 as f32 / SMOOTH_SVG_SCALE_FACTOR)),
+                .map(|value| ScaledPixels(value.0 as f32 / raster_scale)),
         };
         let final_bounds = svg_bounds
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
             .map_size(|size| size.ceil());
 
-        let element_transformation = self.scaled_element_transformation();
         // The SVG's own transformation, which may be animated, sits between its sprite and
         // the element's coordinates, so clipping it is left to the window's content mask.
         let local_content_mask = if transformation == TransformationMatrix::unit() {
@@ -11596,6 +11617,31 @@ mod tests {
                     scaled_bounds(55., 25., 50., 50., window),
                 );
             },
+        );
+    }
+
+    #[test]
+    fn transformations_raster_at_the_scale_they_show() {
+        use super::transformation_raster_scale;
+
+        let scale = |width, height| TransformationMatrix::unit().scale(size(width, height));
+        assert_eq!(
+            transformation_raster_scale(&TransformationMatrix::unit()),
+            1.
+        );
+        assert_eq!(transformation_raster_scale(&scale(0.5, 0.5)), 1.);
+        assert_eq!(transformation_raster_scale(&scale(0., 0.)), 1.);
+        assert_eq!(transformation_raster_scale(&scale(2., 2.)), 2.);
+        // Rounded up to a quarter, by the axis stretched the most.
+        assert_eq!(transformation_raster_scale(&scale(1.1, 0.5)), 1.25);
+        assert_eq!(transformation_raster_scale(&scale(1., 1.6)), 1.75);
+        assert_eq!(transformation_raster_scale(&scale(10., 10.)), 4.);
+        // Turning stretches nothing.
+        let turn = TransformationMatrix::unit().rotate(radians(0.7));
+        assert_eq!(transformation_raster_scale(&turn), 1.);
+        assert_eq!(
+            transformation_raster_scale(&turn.compose(scale(3., 3.))),
+            3.
         );
     }
 

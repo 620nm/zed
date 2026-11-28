@@ -559,8 +559,8 @@ mod tests {
 
     use crate::{
         Context, Easing, IntoElement, Render, SpriteAnimationId, Styled, TestAppContext,
-        TimedTransformation, Transformation, VisualTestContext, Window, div, point, prelude::*, px,
-        red, size, svg,
+        TimedTransformation, Transformation, TransformationMatrix, VisualTestContext, Window, div,
+        point, prelude::*, px, red, size, svg,
     };
 
     const SQUARE_SVG: &[u8] =
@@ -754,6 +754,43 @@ mod tests {
                 .apply(point(px(center.x.0), px(center.y.0)));
             assert!((moved.x.0 - center.x.0 - 100. * window.scale_factor()).abs() < 1e-3);
             assert!((moved.y.0 - center.y.0).abs() < 1e-3);
+        });
+    }
+
+    struct ScaledSvgView;
+
+    impl Render for ScaledSvgView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let icon = || svg().data(SQUARE_SVG).size(px(16.)).text_color(red());
+            div().child(icon()).child(
+                div()
+                    .size(px(16.))
+                    .transform(Transformation::scale(size(2., 2.)))
+                    .child(icon()),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn test_scaled_svg_is_rasterized_at_its_scale(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| ScaledSvgView);
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            let sprites = &window.rendered_frame.scene.monochrome_sprites;
+            let [unscaled, scaled] = [0, 1].map(|index| {
+                sprites
+                    .iter()
+                    .find(|sprite| {
+                        (sprite.transformation == TransformationMatrix::unit()) == (index == 0)
+                    })
+                    .expect("both SVGs should be painted")
+            });
+            assert_eq!(
+                scaled.tile.bounds.size.map(|size| size.0),
+                unscaled.tile.bounds.size.map(|size| size.0 * 2)
+            );
+            // The finer rasterization is drawn over the same area before it's scaled.
+            assert_eq!(scaled.bounds.size, unscaled.bounds.size);
         });
     }
 
