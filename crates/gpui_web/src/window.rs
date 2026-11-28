@@ -15,7 +15,7 @@ use gpui::{
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
     RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, TextInputStateChange,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
-    WindowDecorations, WindowInsets, WindowParams, WindowVisibility, px,
+    WindowDecorations, WindowInsets, WindowParams, WindowVisibility, point, px,
 };
 use gpui_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
@@ -1033,7 +1033,38 @@ impl PlatformWindow for WebWindow {
         self.inner.state.borrow().renderer.gpu_specs()
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        // Software keyboards show candidates in their own strip. Moving the
+        // focused mirror would only risk the browser panning the visual
+        // viewport to reveal it when an opening keyboard covers it.
+        if self.inner.touch_input {
+            return;
+        }
+        // Within the visible part of the canvas, the candidate window stays
+        // on screen and the browser never needs to scroll to reveal the
+        // mirror's caret.
+        let visible_bounds = self.inner.viewport.borrow().visible_bounds;
+        let size = bounds.size.min(&visible_bounds.size);
+        let origin = bounds.origin.clamp(
+            &visible_bounds.origin,
+            &point(
+                visible_bounds.right() - size.width,
+                visible_bounds.bottom() - size.height,
+            ),
+        );
+        // Window coordinates are CSS pixels relative to the canvas's padding
+        // box, as pointer events report them; the mirror's fixed position is
+        // relative to the layout viewport, as the canvas's client rect is.
+        let canvas = &self.inner.canvas;
+        let canvas_rect = canvas.get_bounding_client_rect();
+        let canvas_origin = point(
+            px((canvas_rect.left() + canvas.client_left() as f64) as f32),
+            px((canvas_rect.top() + canvas.client_top() as f64) as f32),
+        );
+        self.inner
+            .ime_mirror
+            .set_caret_bounds(Bounds::new(canvas_origin + origin, size));
+    }
 
     fn request_decorations(&self, _decorations: WindowDecorations) {}
 

@@ -17,7 +17,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use gpui::{Autocapitalize, TextInputAction, TextInputConfiguration};
+use gpui::{Autocapitalize, Bounds, Pixels, TextInputAction, TextInputConfiguration};
 use wasm_bindgen::JsCast;
 
 use crate::window::WebWindowInner;
@@ -222,6 +222,25 @@ impl ImeMirror {
             .set_attribute("inputmode", if enabled { "text" } else { "none" })
         {
             log::warn!("Failed to configure input mode: {error:?}");
+        }
+    }
+
+    /// Moves the element to the caret, given in layout-viewport CSS pixels,
+    /// since browsers anchor IME candidate windows to the focused element's
+    /// caret. One line of the element's text fills its height, so its caret
+    /// lines up with the given bounds however the element has scrolled its
+    /// own text.
+    pub(crate) fn set_caret_bounds(&self, bounds: Bounds<Pixels>) {
+        let style = self.element.style();
+        for (property, value) in [
+            ("left", bounds.origin.x),
+            ("top", bounds.origin.y),
+            ("height", bounds.size.height),
+            ("line-height", bounds.size.height),
+        ] {
+            if let Err(error) = style.set_property(property, &format!("{}px", f32::from(value))) {
+                log::warn!("Failed to position IME mirror: {error:?}");
+            }
         }
     }
 
