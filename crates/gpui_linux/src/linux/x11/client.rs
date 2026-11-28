@@ -282,7 +282,7 @@ impl X11ClientStatePtr {
             return;
         };
         let mut state = client.0.borrow_mut();
-        if state.composing || state.ximc.is_none() {
+        if state.ximc.is_none() {
             return;
         }
 
