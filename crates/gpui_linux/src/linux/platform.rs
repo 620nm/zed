@@ -1383,6 +1383,7 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
         CursorStyle::ClosedHand => &["closedhand", "grabbing", "hand2"],
         CursorStyle::OpenHand => &["openhand", "grab", "hand1"],
         CursorStyle::PointingHand => &["pointer", "hand", "hand2"],
+        CursorStyle::Move => &["all-scroll", "fleur"],
         CursorStyle::ResizeLeft => &["w-resize", "left_side"],
         CursorStyle::ResizeRight => &["e-resize", "right_side"],
         CursorStyle::ResizeLeftRight => &["ew-resize", "sb_h_double_arrow"],

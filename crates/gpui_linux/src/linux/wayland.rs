@@ -23,6 +23,7 @@ pub(super) fn to_shape(style: CursorStyle) -> Shape {
         CursorStyle::ClosedHand => Shape::Grabbing,
         CursorStyle::OpenHand => Shape::Grab,
         CursorStyle::PointingHand => Shape::Pointer,
+        CursorStyle::Move => Shape::Move,
         CursorStyle::ResizeLeft => Shape::WResize,
         CursorStyle::ResizeRight => Shape::EResize,
         CursorStyle::ResizeLeftRight => Shape::EwResize,

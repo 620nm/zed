@@ -575,6 +575,7 @@ impl Platform for WebPlatform {
             CursorStyle::ClosedHand => "grabbing",
             CursorStyle::OpenHand => "grab",
             CursorStyle::PointingHand => "pointer",
+            CursorStyle::Move => "move",
             CursorStyle::ResizeLeft | CursorStyle::ResizeRight | CursorStyle::ResizeLeftRight => {
                 "ew-resize"
             }

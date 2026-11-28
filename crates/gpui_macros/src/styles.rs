@@ -190,7 +190,7 @@ pub fn cursor_style_methods(input: TokenStream) -> TokenStream {
         /// Sets cursor style when hovering over an element to `move`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_move(mut self) -> Self {
-            self.style().mouse_cursor = Some(gpui::CursorStyle::ClosedHand);
+            self.style().mouse_cursor = Some(gpui::CursorStyle::Move);
             self
         }
 
