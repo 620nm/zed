@@ -14,7 +14,7 @@ use smallvec::SmallVec;
 use std::{
     cell::{RefCell, RefMut},
     collections::{BTreeMap, HashSet},
-    ops::Deref,
+    ops::{Deref, Range},
     path::PathBuf,
     rc::{Rc, Weak},
     time::{Duration, Instant},
@@ -895,8 +895,9 @@ impl X11Client {
         let mut state = self.0.borrow_mut();
         state.composing = false;
         if let Some(mut ximc) = state.ximc.take() {
-            if let Some(xim_handler) = state.xim_handler.as_ref() {
+            if let Some(xim_handler) = state.xim_handler.as_mut() {
                 ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
+                xim_handler.reset_preedit();
             } else {
                 log::error!("bug: xim handler not set in reset_ime");
             }
@@ -1217,7 +1218,7 @@ impl X11Client {
                                 let pre_edit =
                                     state.pre_edit_text.clone().unwrap_or(String::default());
                                 drop(state);
-                                window.handle_ime_preedit(pre_edit);
+                                window.handle_ime_preedit(pre_edit, None);
                                 state = self.0.borrow_mut();
                             }
                             xkbc::Status::Cancelled => {
@@ -1227,7 +1228,7 @@ impl X11Client {
                                     window.handle_ime_commit(pre_edit);
                                 }
                                 if let Some(current_key) = keystroke_underlying_dead_key(keysym) {
-                                    window.handle_ime_preedit(current_key);
+                                    window.handle_ime_preedit(current_key, None);
                                 }
                                 state = self.0.borrow_mut();
                                 compose_state.feed(keysym);
@@ -1561,8 +1562,8 @@ impl X11Client {
             XimCallbackEvent::XimCommitEvent(window, text) => {
                 self.xim_handle_commit(window, text);
             }
-            XimCallbackEvent::XimPreeditEvent(window, text) => {
-                self.xim_handle_preedit(window, text);
+            XimCallbackEvent::XimPreeditEvent(window, text, selected_range) => {
+                self.xim_handle_preedit(window, text, selected_range);
             }
             XimCallbackEvent::XimPreeditDoneEvent(window) => {
                 self.xim_handle_preedit_done(window);
@@ -1613,7 +1614,12 @@ impl X11Client {
         Some(())
     }
 
-    fn xim_handle_preedit(&self, window: xproto::Window, text: String) -> Option<()> {
+    fn xim_handle_preedit(
+        &self,
+        window: xproto::Window,
+        text: String,
+        selected_range: Option<Range<usize>>,
+    ) -> Option<()> {
         let Some(window) = self.get_window(window) else {
             log::error!("bug: Failed to get window for XIM preedit");
             return None;
@@ -1623,7 +1629,7 @@ impl X11Client {
         let (mut ximc, xim_handler) = state.take_xim()?;
         state.composing = !text.is_empty();
         drop(state);
-        window.handle_ime_preedit(text);
+        window.handle_ime_preedit(text, selected_range);
 
         if let Some(scaled_area) = window.get_ime_area() {
             let ic_attributes = ximc
