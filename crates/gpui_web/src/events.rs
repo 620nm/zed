@@ -1537,18 +1537,36 @@ fn predicted_pointer_position(
     }
     let (_, predicted) = best?;
     let lead = predicted.time_stamp() - event.time_stamp();
-    let scale = (MAX_PREDICTION_LEAD_MS / lead).min(1.) as f32;
-    let event: &web_sys::MouseEvent = event.as_ref();
-    let predicted: &web_sys::MouseEvent = predicted.as_ref();
-    Some(point(
-        position.x + px((predicted.client_x() - event.client_x()) as f32 * scale),
-        position.y + px((predicted.client_y() - event.client_y()) as f32 * scale),
-    ))
+    let scale = (MAX_PREDICTION_LEAD_MS / lead).min(1.);
+    let delta =
+        mouse_position_in_viewport(predicted.as_ref()) - mouse_position_in_viewport(event.as_ref());
+    Some(position + point(px((delta.x * scale) as f32), px((delta.y * scale) as f32)))
 }
 
 fn mouse_position_in_element(event: &web_sys::MouseEvent) -> Point<Pixels> {
-    // offset_x/offset_y give position relative to the target element's padding edge
-    point(px(event.offset_x() as f32), px(event.offset_y() as f32))
+    let x = mouse_event_coordinate(event, "offsetX", web_sys::MouseEvent::offset_x);
+    let y = mouse_event_coordinate(event, "offsetY", web_sys::MouseEvent::offset_y);
+    point(px(x as f32), px(y as f32))
+}
+
+fn mouse_position_in_viewport(event: &web_sys::MouseEvent) -> Point<f64> {
+    point(
+        mouse_event_coordinate(event, "clientX", web_sys::MouseEvent::client_x),
+        mouse_event_coordinate(event, "clientY", web_sys::MouseEvent::client_y),
+    )
+}
+
+fn mouse_event_coordinate(
+    event: &web_sys::MouseEvent,
+    property: &str,
+    fallback: impl FnOnce(&web_sys::MouseEvent) -> i32,
+) -> f64 {
+    // Stable web-sys getters return integers even when the browser reports subpixels.
+    js_sys::Reflect::get(event, &JsValue::from_str(property))
+        .ok()
+        .and_then(|value| value.as_f64())
+        .filter(|value| value.is_finite())
+        .unwrap_or_else(|| f64::from(fallback(event)))
 }
 
 #[cfg(test)]
