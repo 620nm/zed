@@ -59,7 +59,7 @@ use std::{
     hash::{Hash, Hasher},
     marker::PhantomData,
     mem,
-    ops::Range,
+    ops::{Add, Div, Range, Sub},
     rc::Rc,
     sync::{
         Arc, Weak,
@@ -1186,8 +1186,7 @@ impl Frame {
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
         for hitbox in self.hitboxes.iter().rev() {
-            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-            if bounds.contains(&position) {
+            if hitbox.bounds.contains(&position) && hitbox.content_mask.contains(position) {
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
                     && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
@@ -2764,27 +2763,200 @@ pub struct DispatchEventResult {
 }
 
 /// Indicates which region of the window is visible. Content falling outside of this mask will not be
-/// rendered. Currently, only rectangular content masks are supported, but we give the mask its own type
-/// to leave room to support more complex shapes in the future.
+/// rendered. Masks are rectangular with optional rounded corners.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
-    /// The bounds
+    /// The rectangular bounds of the mask.
     pub bounds: Bounds<P>,
+    /// The corner radii of the mask.
+    pub corner_radii: Corners<P>,
+}
+
+impl<P: Clone + Debug + Default + PartialEq> ContentMask<P> {
+    /// Creates a rectangular content mask with no rounded corners.
+    pub fn new(bounds: Bounds<P>) -> Self {
+        Self {
+            bounds,
+            corner_radii: Corners::default(),
+        }
+    }
+
+    /// Creates a content mask with the given bounds and corner radii.
+    pub const fn rounded(bounds: Bounds<P>, corner_radii: Corners<P>) -> Self {
+        Self {
+            bounds,
+            corner_radii,
+        }
+    }
+}
+
+impl<P> ContentMask<P>
+where
+    P: Ord
+        + Add<P, Output = P>
+        + Sub<Output = P>
+        + Div<f32, Output = P>
+        + Copy
+        + Debug
+        + Default
+        + PartialEq,
+{
+    /// Intersect the content mask with the given content mask.
+    ///
+    /// Nested masks approximate the intersection as one rounded rectangle, preserving only rounded
+    /// corners coincident with the intersected bounds.
+    pub fn intersect(&self, other: &Self) -> Self {
+        let bounds = self.bounds.intersect(&other.bounds);
+        if bounds.is_empty() {
+            return ContentMask {
+                bounds,
+                corner_radii: Corners::default(),
+            };
+        }
+
+        // Compare the input edges directly rather than re-deriving them from
+        // `bounds` so floating-point subtraction/addition does not drop a surviving corner.
+        let self_left = self.bounds.left() >= other.bounds.left();
+        let self_right = self.bounds.right() <= other.bounds.right();
+        let self_top = self.bounds.top() >= other.bounds.top();
+        let self_bottom = self.bounds.bottom() <= other.bounds.bottom();
+
+        let other_left = other.bounds.left() >= self.bounds.left();
+        let other_right = other.bounds.right() <= self.bounds.right();
+        let other_top = other.bounds.top() >= self.bounds.top();
+        let other_bottom = other.bounds.bottom() <= self.bounds.bottom();
+
+        let zero = P::default();
+        let corner_radius =
+            |self_matches: bool, self_radius: P, other_matches: bool, other_radius: P| {
+                let self_radius = if self_matches {
+                    cmp::max(self_radius, zero)
+                } else {
+                    zero
+                };
+                let other_radius = if other_matches {
+                    cmp::max(other_radius, zero)
+                } else {
+                    zero
+                };
+                cmp::max(self_radius, other_radius)
+            };
+
+        let corner_radii = Corners {
+            top_left: corner_radius(
+                self_left && self_top,
+                self.corner_radii.top_left,
+                other_left && other_top,
+                other.corner_radii.top_left,
+            ),
+            top_right: corner_radius(
+                self_right && self_top,
+                self.corner_radii.top_right,
+                other_right && other_top,
+                other.corner_radii.top_right,
+            ),
+            bottom_right: corner_radius(
+                self_right && self_bottom,
+                self.corner_radii.bottom_right,
+                other_right && other_bottom,
+                other.corner_radii.bottom_right,
+            ),
+            bottom_left: corner_radius(
+                self_left && self_bottom,
+                self.corner_radii.bottom_left,
+                other_left && other_bottom,
+                other.corner_radii.bottom_left,
+            ),
+        }
+        .clamp_radii_for_quad_size(bounds.size);
+
+        ContentMask {
+            bounds,
+            corner_radii,
+        }
+    }
 }
 
 impl ContentMask<Pixels> {
     /// Scale the content mask's pixel units by the given scaling factor.
     pub fn scale(&self, factor: f32) -> ContentMask<ScaledPixels> {
+        let bounds = self.bounds.scale(factor);
+        let corner_radii = if self.bounds.is_empty() || bounds.is_empty() || factor <= 0.0 {
+            Corners::default()
+        } else {
+            self.corner_radii
+                .map(|radius| (*radius).max(px(0.0)))
+                .scale(factor)
+                .clamp_radii_for_quad_size(bounds.size)
+        };
         ContentMask {
-            bounds: self.bounds.scale(factor),
+            bounds,
+            corner_radii,
         }
     }
 
-    /// Intersect the content mask with the given content mask.
-    pub fn intersect(&self, other: &Self) -> Self {
-        let bounds = self.bounds.intersect(&other.bounds);
-        ContentMask { bounds }
+    /// Checks whether the given point falls inside this content mask, taking rounded corners into
+    /// account.
+    pub fn contains(&self, point: Point<Pixels>) -> bool {
+        if !self.bounds.contains(&point) {
+            return false;
+        }
+        if self.corner_radii == Corners::default() {
+            return true;
+        }
+
+        let radii = self
+            .corner_radii
+            .clamp_radii_for_quad_size(self.bounds.size);
+        let left = self.bounds.left();
+        let right = self.bounds.right();
+        let top = self.bounds.top();
+        let bottom = self.bounds.bottom();
+
+        let corner_circle = if radii.top_left > px(0.0)
+            && point.x < left + radii.top_left
+            && point.y < top + radii.top_left
+        {
+            Some((
+                Point::new(left + radii.top_left, top + radii.top_left),
+                radii.top_left,
+            ))
+        } else if radii.top_right > px(0.0)
+            && point.x > right - radii.top_right
+            && point.y < top + radii.top_right
+        {
+            Some((
+                Point::new(right - radii.top_right, top + radii.top_right),
+                radii.top_right,
+            ))
+        } else if radii.bottom_right > px(0.0)
+            && point.x > right - radii.bottom_right
+            && point.y > bottom - radii.bottom_right
+        {
+            Some((
+                Point::new(right - radii.bottom_right, bottom - radii.bottom_right),
+                radii.bottom_right,
+            ))
+        } else if radii.bottom_left > px(0.0)
+            && point.x < left + radii.bottom_left
+            && point.y > bottom - radii.bottom_left
+        {
+            Some((
+                Point::new(left + radii.bottom_left, bottom - radii.bottom_left),
+                radii.bottom_left,
+            ))
+        } else {
+            None
+        };
+
+        if let Some((center, radius)) = corner_circle {
+            let delta_x = (point.x - center.x).0;
+            let delta_y = (point.y - center.y).0;
+            delta_x * delta_x + delta_y * delta_y <= radius.0 * radius.0
+        } else {
+            true
+        }
     }
 }
 
@@ -3912,15 +4084,38 @@ impl Window {
         exclusions.sort_unstable_by_key(|span| span.start);
 
         let mut paint_span = |start, end| {
-            self.next_frame.scene.insert_primitive(Underline {
-                content_mask: ContentMask {
-                    bounds: Bounds::from_corners(
-                        point(start, bounds.top()),
-                        point(end, bounds.bottom()),
+            let span = if underline.wavy.as_bool() {
+                // Keep `underline.bounds` intact so the shader's sine wave phase stays
+                // continuous across excluded spans, while keeping outer mask edges intact
+                // so surviving rounded corners are preserved.
+                let clip_left = if start == bounds.left() {
+                    underline.content_mask.bounds.left()
+                } else {
+                    start
+                };
+                let clip_right = if end == bounds.right() {
+                    underline.content_mask.bounds.right()
+                } else {
+                    end
+                };
+                let horizontal_clip = ContentMask::new(Bounds::from_corners(
+                    point(clip_left, underline.content_mask.bounds.top()),
+                    point(clip_right, underline.content_mask.bounds.bottom()),
+                ));
+                Underline {
+                    content_mask: underline.content_mask.intersect(&horizontal_clip),
+                    ..underline
+                }
+            } else {
+                Underline {
+                    bounds: Bounds::new(
+                        point(start, underline.bounds.origin.y),
+                        size(end - start, underline.bounds.size.height),
                     ),
-                },
-                ..underline
-            });
+                    ..underline
+                }
+            };
+            self.next_frame.scene.insert_primitive(span);
         };
         let mut start = bounds.left();
         for exclusion in exclusions {
@@ -3999,8 +4194,19 @@ impl Window {
 
     #[inline]
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
+        let mask = self.content_mask();
+        let bounds = self.cover_bounds(mask.bounds);
+        let corner_radii = if bounds.is_empty() {
+            Corners::default()
+        } else {
+            mask.corner_radii
+                .map(|radius| (*radius).max(px(0.0)))
+                .scale(self.scale_factor())
+                .clamp_radii_for_quad_size(bounds.size)
+        };
         ContentMask {
-            bounds: self.cover_bounds(self.content_mask().bounds),
+            bounds,
+            corner_radii,
         }
     }
 
@@ -5047,15 +5253,12 @@ impl Window {
     /// Obtain the current content mask. This method should only be called during element drawing.
     pub fn content_mask(&self) -> ContentMask<Pixels> {
         self.invalidator.debug_assert_paint_or_prepaint();
-        self.content_mask_stack
-            .last()
-            .cloned()
-            .unwrap_or_else(|| ContentMask {
-                bounds: Bounds {
-                    origin: Point::default(),
-                    size: self.viewport_size,
-                },
+        self.content_mask_stack.last().cloned().unwrap_or_else(|| {
+            ContentMask::new(Bounds {
+                origin: Point::default(),
+                size: self.viewport_size,
             })
+        })
     }
 
     /// Provide elements in the called function with a new namespace in which their identifiers must be unique.
@@ -5445,9 +5648,12 @@ impl Window {
             return;
         }
 
+        // Splitting relies on replacing `content_mask.bounds` with sub-rectangles, which cannot
+        // preserve a rounded outer clip; quads under a rounded mask skip the opaque pass anyway.
+        let has_rounded_mask = quad.content_mask.corner_radii != Corners::default();
         let is_rectangle =
             quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
-        if has_background && is_rectangle {
+        if (has_background && is_rectangle) || has_rounded_mask {
             self.next_frame.scene.insert_primitive(quad);
             return;
         }
@@ -5485,9 +5691,7 @@ impl Window {
 
         if has_background {
             self.next_frame.scene.insert_primitive(Quad {
-                content_mask: ContentMask {
-                    bounds: quad.content_mask.bounds.intersect(&inner_bounds),
-                },
+                content_mask: ContentMask::new(quad.content_mask.bounds.intersect(&inner_bounds)),
                 border_widths: Edges::default(),
                 corner_radii: Corners::default(),
                 ..quad
@@ -5519,9 +5723,7 @@ impl Window {
 
         for strip in strips {
             self.next_frame.scene.insert_primitive(Quad {
-                content_mask: ContentMask {
-                    bounds: quad.content_mask.bounds.intersect(&strip),
-                },
+                content_mask: ContentMask::new(quad.content_mask.bounds.intersect(&strip)),
                 ..strip_quad
             });
         }
@@ -10908,7 +11110,23 @@ mod tests {
                                 .collect::<Vec<_>>();
                             assert_eq!(underline_device_columns(underlines), expected);
                             for underline in underlines {
-                                assert_same_underline_geometry(underline, &original[0]);
+                                if wavy {
+                                    assert_same_underline_geometry(underline, &original[0]);
+                                } else {
+                                    assert_eq!(
+                                        underline.bounds.origin.y,
+                                        original[0].bounds.origin.y
+                                    );
+                                    assert_eq!(
+                                        underline.bounds.size.height,
+                                        original[0].bounds.size.height
+                                    );
+                                    assert_eq!(underline.content_mask, original[0].content_mask);
+                                    assert_eq!(underline.thickness, original[0].thickness);
+                                    assert_eq!(underline.wavy, original[0].wavy);
+                                    assert_eq!(underline.color, original[0].color);
+                                    assert_eq!(underline.pad, original[0].pad);
+                                }
                             }
                         }
                     }
@@ -10962,9 +11180,10 @@ mod tests {
             let scale = window.scale_factor();
             let original_mask = window.content_mask();
             let original_opacity = window.element_opacity();
-            let mask = ContentMask {
-                bounds: Bounds::from_corners(point(px(4.), px(10.)), point(px(16.), px(12.))),
-            };
+            let mask = ContentMask::new(Bounds::from_corners(
+                point(px(4.), px(10.)),
+                point(px(16.), px(12.)),
+            ));
             let style = UnderlineStyle {
                 thickness: px(2.),
                 color: Some(hsla(0.25, 0.5, 0.75, 0.5)),
@@ -11063,9 +11282,10 @@ mod tests {
     #[gpui::test]
     fn test_empty_content_masks_remain_empty_when_snapped(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
-            let viewport = ContentMask {
-                bounds: Bounds::from_corners(point(px(20.), px(20.)), point(px(100.), px(100.))),
-            };
+            let viewport = ContentMask::new(Bounds::from_corners(
+                point(px(20.), px(20.)),
+                point(px(100.), px(100.)),
+            ));
             for fraction in [0., 0.25, 0.5, 0.75] {
                 for bounds in [
                     Bounds::new(point(px(30.), px(120. + fraction)), size(px(40.), px(20.))),
@@ -11084,7 +11304,7 @@ mod tests {
                     ),
                 ] {
                     window.with_content_mask(Some(viewport), |window| {
-                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
                             assert!(window.content_mask().bounds.is_empty());
                             assert!(
                                 window.snapped_content_mask().bounds.is_empty(),
@@ -11110,7 +11330,7 @@ mod tests {
     fn test_nonempty_content_masks_keep_covering_fractional_edges(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
             let bounds = Bounds::new(point(px(30.25), px(40.25)), size(px(0.125), px(0.125)));
-            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
                 let snapped = window.snapped_content_mask().bounds;
                 let scale = window.scale_factor();
                 assert_eq!(snapped, window.cover_bounds(bounds));
@@ -11121,6 +11341,601 @@ mod tests {
                 assert_eq!(snapped.bottom().0, (40.375 * scale).ceil());
             });
         });
+    }
+
+    #[test]
+    fn test_content_mask_intersect_corner_radii() {
+        let outer = ContentMask::new(Bounds::new(point(px(0.), px(0.)), size(px(200.), px(200.))));
+        let inner = ContentMask::rounded(
+            Bounds::new(point(px(20.), px(20.)), size(px(100.), px(80.))),
+            Corners {
+                top_left: px(10.),
+                top_right: px(12.),
+                bottom_right: px(14.),
+                bottom_left: px(16.),
+            },
+        );
+        assert_eq!(outer.intersect(&inner), inner);
+        assert_eq!(inner.intersect(&outer), inner);
+
+        // Clipping the left and bottom edges drops corners on those edges and clamps survivors.
+        let clipped_by =
+            ContentMask::new(Bounds::new(point(px(40.), px(0.)), size(px(200.), px(50.))));
+        let clipped = inner.intersect(&clipped_by);
+        assert_eq!(
+            clipped.bounds,
+            Bounds::new(point(px(40.), px(20.)), size(px(80.), px(30.)))
+        );
+        assert_eq!(
+            clipped.corner_radii,
+            Corners {
+                top_left: px(0.),
+                top_right: px(12.),
+                bottom_right: px(0.),
+                bottom_left: px(0.),
+            }
+        );
+        assert_eq!(clipped_by.intersect(&inner), clipped);
+
+        // Surviving radii clamp to half the intersected shortest side.
+        let narrow = ContentMask::new(Bounds::new(
+            point(px(40.), px(20.)),
+            size(px(100.), px(10.)),
+        ));
+        let narrow_clipped = inner.intersect(&narrow);
+        assert_eq!(narrow_clipped.corner_radii.top_right, px(5.));
+        assert_eq!(narrow_clipped.corner_radii.top_left, px(0.));
+
+        // Overlapping rounded masks sharing a corner keep the tighter (larger) radius.
+        let shared_bounds = Bounds::new(point(px(10.), px(10.)), size(px(100.), px(100.)));
+        let small = ContentMask::rounded(shared_bounds, Corners::all(px(8.)));
+        let large = ContentMask::rounded(
+            shared_bounds,
+            Corners {
+                top_left: px(20.),
+                top_right: px(4.),
+                bottom_right: px(0.),
+                bottom_left: px(16.),
+            },
+        );
+        let expected_shared = ContentMask::rounded(
+            shared_bounds,
+            Corners {
+                top_left: px(20.),
+                top_right: px(8.),
+                bottom_right: px(8.),
+                bottom_left: px(16.),
+            },
+        );
+        assert_eq!(small.intersect(&large), expected_shared);
+        assert_eq!(large.intersect(&small), expected_shared);
+
+        // Disjoint masks collapse to empty bounds and zero corner radii.
+        let disjoint = ContentMask::rounded(
+            Bounds::new(point(px(300.), px(300.)), size(px(50.), px(50.))),
+            Corners::all(px(10.)),
+        );
+        let empty = inner.intersect(&disjoint);
+        assert!(empty.bounds.is_empty());
+        assert_eq!(empty.corner_radii, Corners::default());
+
+        // Fractional edges that might differ by 1 ULP under subtract-then-add still match.
+        let fractional_rounded = ContentMask::rounded(
+            Bounds::new(point(px(0.0), px(0.0)), size(px(100.3), px(100.3))),
+            Corners::all(px(12.)),
+        );
+        let fractional_clip = ContentMask::new(Bounds::new(
+            point(px(10.1), px(0.0)),
+            size(px(200.0), px(200.0)),
+        ));
+        let fractional_result = fractional_rounded.intersect(&fractional_clip);
+        assert_eq!(fractional_result.corner_radii.top_left, px(0.));
+        assert_eq!(fractional_result.corner_radii.bottom_left, px(0.));
+        assert_eq!(fractional_result.corner_radii.top_right, px(12.));
+        assert_eq!(fractional_result.corner_radii.bottom_right, px(12.));
+    }
+
+    #[test]
+    fn test_content_mask_contains() {
+        let mask = ContentMask::rounded(
+            Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.))),
+            Corners {
+                top_left: px(20.),
+                top_right: px(0.),
+                bottom_right: px(16.),
+                bottom_left: px(10.),
+            },
+        );
+
+        // Interior and unrounded corner.
+        assert!(mask.contains(point(px(60.), px(60.))));
+        assert!(mask.contains(point(px(109.), px(20.))));
+
+        // Outside rectangular bounds.
+        assert!(!mask.contains(point(px(9.), px(60.))));
+        assert!(!mask.contains(point(px(110.), px(60.))));
+        assert!(!mask.contains(point(px(60.), px(19.))));
+        assert!(!mask.contains(point(px(60.), px(100.))));
+
+        // Top-left corner (center at (30, 40), radius 20):
+        // (11, 21) -> delta (-19, -19), dist^2 = 722 > 400 (outside).
+        // (16, 26) -> delta (-14, -14), dist^2 = 392 <= 400 (inside).
+        assert!(!mask.contains(point(px(10.), px(20.))));
+        assert!(!mask.contains(point(px(11.), px(21.))));
+        assert!(mask.contains(point(px(16.), px(26.))));
+        assert!(mask.contains(point(px(30.), px(20.))));
+
+        // Bottom-right corner (center at (94, 84), radius 16):
+        // (109, 99) -> delta (15, 15), dist^2 = 450 > 256 (outside).
+        // (105, 95) -> delta (11, 11), dist^2 = 242 <= 256 (inside).
+        assert!(!mask.contains(point(px(109.), px(99.))));
+        assert!(mask.contains(point(px(105.), px(95.))));
+
+        // Bottom-left corner (center at (20, 90), radius 10):
+        // (11, 99) -> delta (-9, 9), dist^2 = 162 > 100 (outside).
+        // (13, 97) -> delta (-7, 7), dist^2 = 98 <= 100 (inside).
+        assert!(!mask.contains(point(px(11.), px(99.))));
+        assert!(mask.contains(point(px(13.), px(97.))));
+
+        // Top-right corner (center at (98, 32), radius 12):
+        // (109, 21) -> delta (11, -11), dist^2 = 242 > 144 (outside).
+        // (106, 24) -> delta (8, -8), dist^2 = 128 <= 144 (inside).
+        let top_right_mask = ContentMask::rounded(
+            Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.))),
+            Corners {
+                top_right: px(12.),
+                ..Corners::default()
+            },
+        );
+        assert!(!top_right_mask.contains(point(px(109.), px(20.))));
+        assert!(!top_right_mask.contains(point(px(109.), px(21.))));
+        assert!(top_right_mask.contains(point(px(106.), px(24.))));
+        assert!(top_right_mask.contains(point(px(98.), px(20.))));
+
+        // Oversized radii clamp to half the shortest side (40):
+        // top-left center (50, 60), top-right center (70, 60), radius 40 (r^2 = 1600).
+        let oversized = ContentMask::rounded(
+            Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.))),
+            Corners::all(px(9999.)),
+        );
+        assert!(!oversized.contains(point(px(15.), px(25.))));
+        assert!(oversized.contains(point(px(22.), px(32.))));
+        assert!(!oversized.contains(point(px(105.), px(25.))));
+        assert!(oversized.contains(point(px(98.), px(32.))));
+        assert!(oversized.contains(point(px(60.), px(60.))));
+
+        // Negative radii behave as unrounded corners.
+        let negative = ContentMask::rounded(
+            Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.))),
+            Corners::all(px(-5.)),
+        );
+        assert!(negative.contains(point(px(10.), px(20.))));
+        assert!(negative.contains(point(px(109.), px(20.))));
+        assert!(negative.contains(point(px(10.), px(99.))));
+        assert!(negative.contains(point(px(109.), px(99.))));
+        assert!(!negative.contains(point(px(9.), px(20.))));
+
+        // Empty mask contains nothing.
+        let empty = ContentMask::rounded(
+            Bounds::new(point(px(10.), px(20.)), size(px(0.), px(80.))),
+            Corners::all(px(10.)),
+        );
+        assert!(!empty.contains(point(px(10.), px(20.))));
+    }
+
+    #[test]
+    fn test_content_mask_scale_clamps_radii() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.)));
+
+        let oversized = ContentMask::rounded(bounds, Corners::all(px(9999.))).scale(2.0);
+        assert_eq!(
+            oversized.bounds,
+            Bounds::new(
+                point(ScaledPixels(20.), ScaledPixels(40.)),
+                size(ScaledPixels(200.), ScaledPixels(160.)),
+            )
+        );
+        assert_eq!(oversized.corner_radii, Corners::all(ScaledPixels(80.)));
+
+        let mixed = ContentMask::rounded(
+            bounds,
+            Corners {
+                top_left: px(-5.),
+                top_right: px(10.),
+                bottom_right: px(9999.),
+                bottom_left: px(0.),
+            },
+        )
+        .scale(1.5);
+        assert_eq!(
+            mixed.corner_radii,
+            Corners {
+                top_left: ScaledPixels(0.),
+                top_right: ScaledPixels(15.),
+                bottom_right: ScaledPixels(60.),
+                bottom_left: ScaledPixels(0.),
+            }
+        );
+
+        let empty = ContentMask::rounded(
+            Bounds::new(point(px(10.), px(20.)), size(px(0.), px(80.))),
+            Corners::all(px(20.)),
+        )
+        .scale(2.0);
+        assert_eq!(empty.corner_radii, Corners::default());
+
+        let zero_scale = ContentMask::rounded(bounds, Corners::all(px(20.))).scale(0.0);
+        assert_eq!(zero_scale.corner_radii, Corners::default());
+    }
+
+    #[test]
+    fn test_style_overflow_mask_corner_radii() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.)));
+        let rem_size = px(16.);
+
+        let mut style = crate::Style::default();
+        style.corner_radii = Corners {
+            top_left: crate::AbsoluteLength::Pixels(px(20.)),
+            top_right: crate::AbsoluteLength::Pixels(px(20.)),
+            bottom_right: crate::AbsoluteLength::Pixels(px(20.)),
+            bottom_left: crate::AbsoluteLength::Pixels(px(20.)),
+        };
+        assert_eq!(style.overflow_mask(bounds, rem_size), None);
+
+        style.overflow = Point {
+            x: crate::Overflow::Hidden,
+            y: crate::Overflow::Hidden,
+        };
+        assert_eq!(
+            style.overflow_mask(bounds, rem_size),
+            Some(ContentMask::rounded(bounds, Corners::all(px(20.))))
+        );
+
+        // Visible border insets bounds and subtracts border width from corner radii.
+        style.border_color = Some(crate::red());
+        style.border_widths = crate::Edges::all(crate::AbsoluteLength::Pixels(px(4.)));
+        assert_eq!(
+            style.overflow_mask(bounds, rem_size),
+            Some(ContentMask::rounded(
+                Bounds::new(point(px(14.), px(24.)), size(px(92.), px(72.))),
+                Corners::all(px(16.)),
+            ))
+        );
+
+        // Asymmetric borders subtract the thicker adjacent border width at each corner.
+        style.border_widths = crate::Edges {
+            top: crate::AbsoluteLength::Pixels(px(2.)),
+            right: crate::AbsoluteLength::Pixels(px(6.)),
+            bottom: crate::AbsoluteLength::Pixels(px(10.)),
+            left: crate::AbsoluteLength::Pixels(px(8.)),
+        };
+        assert_eq!(
+            style.overflow_mask(bounds, rem_size),
+            Some(ContentMask::rounded(
+                Bounds::new(point(px(18.), px(22.)), size(px(86.), px(68.))),
+                Corners {
+                    top_left: px(12.),
+                    top_right: px(14.),
+                    bottom_right: px(10.),
+                    bottom_left: px(10.),
+                },
+            ))
+        );
+
+        // Border thicker than the outer radius produces sharp inner corners (0, not negative).
+        style.border_widths = crate::Edges::all(crate::AbsoluteLength::Pixels(px(25.)));
+        assert_eq!(
+            style.overflow_mask(bounds, rem_size),
+            Some(ContentMask::new(Bounds::new(
+                point(px(35.), px(45.)),
+                size(px(50.), px(30.)),
+            )))
+        );
+
+        // Transparent border does not inset bounds or corner radii.
+        style.border_color = Some(crate::transparent_black());
+        assert_eq!(
+            style.overflow_mask(bounds, rem_size),
+            Some(ContentMask::rounded(bounds, Corners::all(px(20.))))
+        );
+
+        // Border collapsing bounds to empty yields zero corner radii.
+        style.border_color = Some(crate::red());
+        style.border_widths = crate::Edges::all(crate::AbsoluteLength::Pixels(px(60.)));
+        let collapsed = style
+            .overflow_mask(bounds, rem_size)
+            .expect("hidden overflow produces a mask");
+        assert!(collapsed.bounds.is_empty());
+        assert_eq!(collapsed.corner_radii, Corners::default());
+    }
+
+    #[gpui::test]
+    fn test_rounded_content_mask_clips_hitboxes(cx: &mut TestAppContext) {
+        struct RoundedClipView(Rc<Cell<usize>>);
+
+        impl Render for RoundedClipView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div()
+                    .size(px(100.))
+                    .rounded(px(20.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .size_full()
+                            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                clicks.set(clicks.get() + 1)
+                            }),
+                    )
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            |_, _| RoundedClipView(clicks)
+        });
+        cx.run_until_parked();
+
+        // Points inside the 100x100 box but outside the 20px rounded corners do not hit.
+        cx.simulate_click(point(px(2.), px(2.)), crate::Modifiers::none());
+        cx.simulate_click(point(px(98.), px(2.)), crate::Modifiers::none());
+        cx.simulate_click(point(px(2.), px(98.)), crate::Modifiers::none());
+        cx.simulate_click(point(px(98.), px(98.)), crate::Modifiers::none());
+        assert_eq!(clicks.get(), 0);
+
+        // Points inside the rounded corner arc and interior do hit.
+        cx.simulate_click(point(px(10.), px(10.)), crate::Modifiers::none());
+        cx.simulate_click(point(px(50.), px(50.)), crate::Modifiers::none());
+        assert_eq!(clicks.get(), 2);
+    }
+
+    #[gpui::test]
+    fn test_snapped_content_mask_preserves_rounded_corners(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            let bounds = Bounds::new(point(px(10.), px(10.)), size(px(40.), px(40.)));
+            let mask = ContentMask::rounded(bounds, Corners::all(px(12.)));
+            window.with_content_mask(Some(mask), |window| {
+                let snapped = window.snapped_content_mask();
+                assert_eq!(snapped.bounds, window.cover_bounds(bounds));
+                assert_eq!(
+                    snapped.corner_radii,
+                    Corners::all(ScaledPixels(12. * scale))
+                );
+            });
+
+            let empty = ContentMask::rounded(
+                Bounds::new(point(px(10.), px(10.)), size(px(0.), px(40.))),
+                Corners::all(px(12.)),
+            );
+            window.with_content_mask(Some(empty), |window| {
+                let snapped = window.snapped_content_mask();
+                assert!(snapped.bounds.is_empty());
+                assert_eq!(snapped.corner_radii, Corners::default());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_paint_quad_under_rounded_content_mask_does_not_split(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(10.), px(10.)), size(px(80.), px(80.)));
+            let mask = ContentMask::rounded(bounds, Corners::all(px(16.)));
+            window.with_content_mask(Some(mask), |window| {
+                let expected_mask = window.snapped_content_mask();
+                window.next_frame.scene.clear();
+                window.paint_quad(crate::quad(
+                    bounds,
+                    Corners::default(),
+                    crate::blue(),
+                    crate::Edges::all(px(2.)),
+                    crate::red(),
+                    crate::BorderStyle::Solid,
+                ));
+                assert_eq!(window.next_frame.scene.quads.len(), 1);
+                assert_eq!(window.next_frame.scene.quads[0].content_mask, expected_mask);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_underline_exclusions_preserve_rounded_content_mask(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            let mask = ContentMask::rounded(
+                Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.))),
+                Corners::all(px(16.)),
+            );
+            let origin = point(px(4.), px(4.));
+            let width = px(92.);
+            let exclusion = ScaledPixels(40. * scale)..ScaledPixels(52. * scale);
+
+            window.with_content_mask(Some(mask), |window| {
+                let expected_mask = window.snapped_content_mask();
+
+                let straight_style = UnderlineStyle {
+                    thickness: px(4.),
+                    color: Some(crate::red()),
+                    wavy: false,
+                };
+                let straight = paint_test_underlines(window, |window| {
+                    window.paint_underline_with_exclusions(
+                        origin,
+                        width,
+                        &straight_style,
+                        std::slice::from_ref(&exclusion),
+                    );
+                });
+                assert_eq!(straight.len(), 2);
+                assert_eq!(straight[0].content_mask, expected_mask);
+                assert_eq!(straight[1].content_mask, expected_mask);
+                assert_eq!(
+                    straight[0].bounds,
+                    Bounds::from_corners(
+                        point(ScaledPixels(4. * scale), ScaledPixels(4. * scale)),
+                        point(ScaledPixels(40. * scale), ScaledPixels(8. * scale)),
+                    )
+                );
+                assert_eq!(
+                    straight[1].bounds,
+                    Bounds::from_corners(
+                        point(ScaledPixels(52. * scale), ScaledPixels(4. * scale)),
+                        point(ScaledPixels(96. * scale), ScaledPixels(8. * scale)),
+                    )
+                );
+
+                let wavy_style = UnderlineStyle {
+                    thickness: px(4.),
+                    color: Some(crate::red()),
+                    wavy: true,
+                };
+                let original_wavy = paint_test_underlines(window, |window| {
+                    window.paint_underline(origin, width, &wavy_style);
+                })[0];
+                let wavy = paint_test_underlines(window, |window| {
+                    window.paint_underline_with_exclusions(
+                        origin,
+                        width,
+                        &wavy_style,
+                        std::slice::from_ref(&exclusion),
+                    );
+                });
+                assert_eq!(wavy.len(), 2);
+                assert_same_underline_geometry(&wavy[0], &original_wavy);
+                assert_same_underline_geometry(&wavy[1], &original_wavy);
+                assert_eq!(
+                    wavy[0].content_mask,
+                    ContentMask::rounded(
+                        Bounds::from_corners(
+                            point(ScaledPixels(0.), ScaledPixels(0.)),
+                            point(ScaledPixels(40. * scale), ScaledPixels(100. * scale)),
+                        ),
+                        Corners {
+                            top_left: ScaledPixels(16. * scale),
+                            top_right: ScaledPixels(0.),
+                            bottom_right: ScaledPixels(0.),
+                            bottom_left: ScaledPixels(16. * scale),
+                        },
+                    )
+                );
+                assert_eq!(
+                    wavy[1].content_mask,
+                    ContentMask::rounded(
+                        Bounds::from_corners(
+                            point(ScaledPixels(52. * scale), ScaledPixels(0.)),
+                            point(ScaledPixels(100. * scale), ScaledPixels(100. * scale)),
+                        ),
+                        Corners {
+                            top_left: ScaledPixels(0.),
+                            top_right: ScaledPixels(16. * scale),
+                            bottom_right: ScaledPixels(16. * scale),
+                            bottom_left: ScaledPixels(0.),
+                        },
+                    )
+                );
+                let expected_columns = ((4. * scale) as i32..(40. * scale) as i32)
+                    .chain((52. * scale) as i32..(96. * scale) as i32)
+                    .collect::<Vec<_>>();
+                assert_eq!(underline_device_columns(wavy), expected_columns);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_cached_view_repaints_when_content_mask_corner_radii_change(cx: &mut TestAppContext) {
+        struct Child {
+            renders: usize,
+        }
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full().bg(crate::rgb(0xff0000))
+            }
+        }
+
+        struct Root {
+            radius: Pixels,
+            child: crate::Entity<Child>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(100.))
+                    .overflow_hidden()
+                    .rounded(self.radius)
+                    .child(
+                        self.child
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size(px(100.))),
+                    )
+            }
+        }
+
+        fn update_and_draw(
+            window: crate::WindowHandle<Root>,
+            child: &crate::Entity<Child>,
+            cx: &mut TestAppContext,
+            update: impl FnOnce(&mut Root),
+        ) -> (ContentMask<ScaledPixels>, f32, usize) {
+            window
+                .update(cx, |root, _, cx| {
+                    update(root);
+                    cx.notify();
+                })
+                .expect("update root");
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let quads = &window.rendered_frame.scene.quads;
+                assert_eq!(quads.len(), 1);
+                (
+                    quads[0].content_mask,
+                    window.scale_factor(),
+                    child.read(cx).renders,
+                )
+            })
+            .expect("draw window")
+        }
+
+        let child = cx.new(|_| Child { renders: 0 });
+        let window = cx.add_window(|_, _| Root {
+            radius: px(0.),
+            child: child.clone(),
+        });
+
+        let (initial_mask, scale, renders) = update_and_draw(window, &child, cx, |_| {});
+        assert_eq!(renders, 1);
+        assert_eq!(initial_mask.corner_radii, Corners::default());
+
+        // Redrawing with identical bounds and corner_radii reuses the cached view.
+        let (reused_mask, _, renders) = update_and_draw(window, &child, cx, |_| {});
+        assert_eq!(renders, 1);
+        assert_eq!(reused_mask, initial_mask);
+
+        // Changing corner_radii while keeping bounds identical invalidates the cached view.
+        let (rounded_mask, _, renders) =
+            update_and_draw(window, &child, cx, |root| root.radius = px(16.));
+        assert_eq!(renders, 2);
+        assert_eq!(rounded_mask.bounds, initial_mask.bounds);
+        assert_eq!(
+            rounded_mask.corner_radii,
+            Corners::all(ScaledPixels(16. * scale))
+        );
+
+        let (reused_rounded_mask, _, renders) = update_and_draw(window, &child, cx, |_| {});
+        assert_eq!(renders, 2);
+        assert_eq!(reused_rounded_mask, rounded_mask);
+
+        let (updated_mask, _, renders) =
+            update_and_draw(window, &child, cx, |root| root.radius = px(8.));
+        assert_eq!(renders, 3);
+        assert_eq!(updated_mask.bounds, initial_mask.bounds);
+        assert_eq!(
+            updated_mask.corner_radii,
+            Corners::all(ScaledPixels(8. * scale))
+        );
     }
 
     #[gpui::test]
@@ -11200,12 +12015,12 @@ mod tests {
             canvas(
                 |_, _, _| {},
                 move |_, _, window, _| {
-                    window.content_mask_stack.push(ContentMask {
-                        bounds: Bounds::from_corners(
+                    window
+                        .content_mask_stack
+                        .push(ContentMask::new(Bounds::from_corners(
                             point(px(-1000.), px(-1000.)),
                             point(px(1000.), px(1000.)),
-                        ),
-                    });
+                        )));
                     paint(window);
                     window.content_mask_stack.pop();
                 },

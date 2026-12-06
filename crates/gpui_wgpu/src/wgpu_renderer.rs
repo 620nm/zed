@@ -2,8 +2,9 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, ContentMask, Corners, DevicePixels, GpuSpecs, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -95,9 +96,45 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct PodCorners {
+    top_left: f32,
+    top_right: f32,
+    bottom_right: f32,
+    bottom_left: f32,
+}
+
+impl From<Corners<ScaledPixels>> for PodCorners {
+    fn from(corners: Corners<ScaledPixels>) -> Self {
+        Self {
+            top_left: corners.top_left.0,
+            top_right: corners.top_right.0,
+            bottom_right: corners.bottom_right.0,
+            bottom_left: corners.bottom_left.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PodContentMask {
+    bounds: PodBounds,
+    corner_radii: PodCorners,
+}
+
+impl From<ContentMask<ScaledPixels>> for PodContentMask {
+    fn from(mask: ContentMask<ScaledPixels>) -> Self {
+        Self {
+            bounds: mask.bounds.into(),
+            corner_radii: mask.corner_radii.into(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct SurfaceParams {
     bounds: PodBounds,
-    content_mask: PodBounds,
+    content_mask: PodContentMask,
 }
 
 #[repr(C)]
@@ -2891,7 +2928,7 @@ mod tests {
             order: 0,
             border_style: BorderStyle::Solid,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask::new(bounds),
             background: color.into(),
             border_color: color,
             corner_radii: Corners::default(),
@@ -2938,6 +2975,348 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_clips_quad_to_rounded_content_mask() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(0.0),
+                y: ScaledPixels(0.0),
+            },
+            size: Size {
+                width: ScaledPixels(64.0),
+                height: ScaledPixels(64.0),
+            },
+        };
+
+        let mut rounded_quad = solid_quad(0.0, 0.0, 64.0, 64.0, gpui::red());
+        rounded_quad.content_mask = ContentMask::rounded(bounds, Corners::all(ScaledPixels(16.0)));
+
+        let mut scene = Scene::default();
+        // An opaque background behind an opaque rectangle quad with a rounded content mask
+        // verifies the child quad does not bypass the rounded clip via the opaque pass.
+        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        scene.insert_primitive(rounded_quad);
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        assert_pixel(&image, 0, 0, BLUE);
+        assert_pixel(&image, 63, 0, BLUE);
+        assert_pixel(&image, 0, 63, BLUE);
+        assert_pixel(&image, 63, 63, BLUE);
+        assert_pixel(&image, 3, 3, BLUE);
+
+        assert_pixel(&image, 32, 32, RED);
+        assert_pixel(&image, 32, 1, RED);
+        assert_pixel(&image, 1, 32, RED);
+        assert_pixel(&image, 62, 32, RED);
+        assert_pixel(&image, 32, 62, RED);
+        assert_pixel(&image, 5, 5, RED);
+
+        // Pixel (4, 4) has center (4.5, 4.5), distance ~= 16.26 from the top-left corner circle
+        // center (16, 16), so sdf ~= +0.26 and alpha ~= 0.24.
+        let edge = image.get_pixel(4, 4).0;
+        assert!(
+            edge[0] > 20 && edge[0] < 240 && edge[2] > 20 && edge[2] < 240,
+            "expected anti-aliased blend at corner edge (4, 4), got {edge:?}"
+        );
+
+        let mut top_left_only = solid_quad(0.0, 0.0, 64.0, 64.0, gpui::red());
+        top_left_only.content_mask = ContentMask::rounded(
+            bounds,
+            Corners {
+                top_left: ScaledPixels(16.0),
+                ..Corners::default()
+            },
+        );
+        let mut asymmetric_scene = Scene::default();
+        asymmetric_scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        asymmetric_scene.insert_primitive(top_left_only);
+        asymmetric_scene.finish();
+
+        let asymmetric_image =
+            renderer.render_scene_to_image(&asymmetric_scene, device_size(64, 64))?;
+        assert_pixel(&asymmetric_image, 0, 0, BLUE);
+        assert_pixel(&asymmetric_image, 63, 0, RED);
+        assert_pixel(&asymmetric_image, 0, 63, RED);
+        assert_pixel(&asymmetric_image, 63, 63, RED);
+
+        let bordered_rounded_quad = Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: ContentMask::rounded(bounds, Corners::all(ScaledPixels(16.0))),
+            background: gpui::red().into(),
+            border_color: gpui::blue(),
+            corner_radii: Corners::all(ScaledPixels(4.0)),
+            border_widths: Edges::all(ScaledPixels(4.0)),
+        };
+        let mut shaped_scene = Scene::default();
+        shaped_scene.insert_primitive(bordered_rounded_quad);
+        shaped_scene.finish();
+
+        let shaped_image = renderer.render_scene_to_image(&shaped_scene, device_size(64, 64))?;
+        // Pixels inside the quad's 4px corners but outside the 16px mask must stay uncolored.
+        assert_pixel(&shaped_image, 0, 0, BLACK);
+        assert_pixel(&shaped_image, 3, 3, BLACK);
+        assert_pixel(&shaped_image, 60, 3, BLACK);
+        assert_pixel(&shaped_image, 3, 60, BLACK);
+        assert_pixel(&shaped_image, 60, 60, BLACK);
+        assert_pixel(&shaped_image, 32, 1, BLUE);
+        assert_pixel(&shaped_image, 1, 32, BLUE);
+        assert_pixel(&shaped_image, 62, 32, BLUE);
+        assert_pixel(&shaped_image, 32, 62, BLUE);
+        assert_pixel(&shaped_image, 32, 32, RED);
+
+        // Oversized raw GPU corner radii clamp safely instead of inverting the SDF.
+        let mut oversized_quad = solid_quad(0.0, 0.0, 64.0, 64.0, gpui::red());
+        oversized_quad.content_mask =
+            ContentMask::rounded(bounds, Corners::all(ScaledPixels(9999.0)));
+        let mut oversized_scene = Scene::default();
+        oversized_scene.insert_primitive(oversized_quad);
+        oversized_scene.finish();
+
+        let oversized_image =
+            renderer.render_scene_to_image(&oversized_scene, device_size(64, 64))?;
+        assert_pixel(&oversized_image, 0, 0, BLACK);
+        assert_pixel(&oversized_image, 63, 63, BLACK);
+        assert_pixel(&oversized_image, 32, 32, RED);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_clips_path_and_underline_to_rounded_content_mask() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+
+        let mut builder = gpui::PathBuilder::fill();
+        builder.move_to(gpui::point(gpui::px(0.), gpui::px(0.)));
+        builder.line_to(gpui::point(gpui::px(64.), gpui::px(0.)));
+        builder.line_to(gpui::point(gpui::px(64.), gpui::px(64.)));
+        builder.line_to(gpui::point(gpui::px(0.), gpui::px(64.)));
+        builder.close();
+        let path = builder.build()?;
+        let path_mask = ContentMask::rounded(
+            gpui::Bounds {
+                origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                size: gpui::size(gpui::px(64.), gpui::px(64.)),
+            },
+            Corners {
+                top_left: gpui::px(16.),
+                ..Corners::default()
+            },
+        );
+        let mut path_scene = Scene::default();
+        path_scene.insert_primitive(PaintedPath::new(path, 1., path_mask, gpui::red().into()));
+        path_scene.finish();
+
+        let path_image = renderer.render_scene_to_image(&path_scene, device_size(64, 64))?;
+        assert_pixel(&path_image, 0, 0, BLACK);
+        assert_pixel(&path_image, 3, 3, BLACK);
+        assert_pixel(&path_image, 32, 32, RED);
+        assert_pixel(&path_image, 63, 63, RED);
+
+        let mask_bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(0.0),
+                y: ScaledPixels(0.0),
+            },
+            size: Size {
+                width: ScaledPixels(64.0),
+                height: ScaledPixels(64.0),
+            },
+        };
+        let underline_bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(0.0),
+                y: ScaledPixels(0.0),
+            },
+            size: Size {
+                width: ScaledPixels(64.0),
+                height: ScaledPixels(4.0),
+            },
+        };
+        let mut underline_scene = Scene::default();
+        underline_scene.insert_primitive(Underline {
+            order: 0,
+            pad: 0,
+            bounds: underline_bounds,
+            content_mask: ContentMask::rounded(
+                mask_bounds,
+                Corners {
+                    top_left: ScaledPixels(16.0),
+                    ..Corners::default()
+                },
+            ),
+            color: gpui::red(),
+            thickness: ScaledPixels(4.0),
+            wavy: false.into(),
+        });
+        underline_scene.finish();
+
+        let underline_image =
+            renderer.render_scene_to_image(&underline_scene, device_size(64, 64))?;
+        assert_pixel(&underline_image, 0, 1, BLACK);
+        assert_pixel(&underline_image, 2, 1, BLACK);
+        assert_pixel(&underline_image, 32, 1, RED);
+        assert_pixel(&underline_image, 32, 2, RED);
+        assert_pixel(&underline_image, 60, 1, RED);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_clips_shadow_sprites_and_wavy_underline_to_rounded_content_mask()
+    -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(0.0),
+                y: ScaledPixels(0.0),
+            },
+            size: Size {
+                width: ScaledPixels(64.0),
+                height: ScaledPixels(64.0),
+            },
+        };
+        let rounded_mask = ContentMask::rounded(bounds, Corners::all(ScaledPixels(16.0)));
+
+        let mut shadow_scene = Scene::default();
+        shadow_scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(0.0),
+            bounds,
+            corner_radii: Corners::default(),
+            content_mask: rounded_mask,
+            color: gpui::red(),
+            shape_bounds: bounds,
+            shape_corner_radii: Corners::default(),
+            inset: false.into(),
+            pad: 0,
+        });
+        shadow_scene.finish();
+
+        let shadow_image = renderer.render_scene_to_image(&shadow_scene, device_size(64, 64))?;
+        assert_pixel(&shadow_image, 0, 0, BLACK);
+        assert_pixel(&shadow_image, 3, 3, BLACK);
+        assert_pixel(&shadow_image, 63, 0, BLACK);
+        assert_pixel(&shadow_image, 0, 63, BLACK);
+        assert_pixel(&shadow_image, 63, 63, BLACK);
+        assert_pixel(&shadow_image, 32, 32, RED);
+        assert_pixel(&shadow_image, 32, 1, RED);
+        assert_pixel(&shadow_image, 1, 32, RED);
+
+        let tile_size = device_size(64, 64);
+        let mono_tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(
+                gpui::AtlasKey::Svg(gpui::RenderSvgParams {
+                    path: gpui::SharedString::from("rounded-mask-test-mono"),
+                    size: tile_size,
+                }),
+                &mut || {
+                    Ok(Some((
+                        tile_size,
+                        std::borrow::Cow::Owned(vec![255u8; 64 * 64]),
+                    )))
+                },
+            )?
+            .expect("monochrome atlas tile should be allocated");
+
+        let mut mono_scene = Scene::default();
+        mono_scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: gpui::SpriteAnimationId::NONE,
+            tile: mono_tile,
+            bounds,
+            content_mask: rounded_mask,
+            color: gpui::red(),
+            transformation: gpui::TransformationMatrix::unit(),
+        });
+        mono_scene.finish();
+
+        let mono_image = renderer.render_scene_to_image(&mono_scene, device_size(64, 64))?;
+        assert_pixel(&mono_image, 0, 0, BLACK);
+        assert_pixel(&mono_image, 3, 3, BLACK);
+        assert_pixel(&mono_image, 63, 0, BLACK);
+        assert_pixel(&mono_image, 0, 63, BLACK);
+        assert_pixel(&mono_image, 63, 63, BLACK);
+        assert_pixel(&mono_image, 32, 32, RED);
+        assert_pixel(&mono_image, 32, 1, RED);
+        assert_pixel(&mono_image, 1, 32, RED);
+
+        let poly_tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(
+                gpui::AtlasKey::Image(gpui::RenderImageParams {
+                    image_id: gpui::ImageId(1),
+                    frame_index: 0,
+                }),
+                &mut || {
+                    Ok(Some((
+                        tile_size,
+                        std::borrow::Cow::Owned([0u8, 0, 255, 255].repeat(64 * 64)),
+                    )))
+                },
+            )?
+            .expect("polychrome atlas tile should be allocated");
+
+        let mut poly_scene = Scene::default();
+        poly_scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile: poly_tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: rounded_mask,
+            corner_radii: Corners::default(),
+        });
+        poly_scene.finish();
+
+        let poly_image = renderer.render_scene_to_image(&poly_scene, device_size(64, 64))?;
+        assert_pixel(&poly_image, 0, 0, BLACK);
+        assert_pixel(&poly_image, 3, 3, BLACK);
+        assert_pixel(&poly_image, 63, 0, BLACK);
+        assert_pixel(&poly_image, 0, 63, BLACK);
+        assert_pixel(&poly_image, 63, 63, BLACK);
+        assert_pixel(&poly_image, 32, 32, RED);
+        assert_pixel(&poly_image, 32, 1, RED);
+        assert_pixel(&poly_image, 1, 32, RED);
+
+        let wavy_bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(0.0),
+                y: ScaledPixels(0.0),
+            },
+            size: Size {
+                width: ScaledPixels(64.0),
+                height: ScaledPixels(12.0),
+            },
+        };
+        let mut wavy_scene = Scene::default();
+        wavy_scene.insert_primitive(Underline {
+            order: 0,
+            pad: 0,
+            bounds: wavy_bounds,
+            content_mask: rounded_mask,
+            color: gpui::red(),
+            thickness: ScaledPixels(4.0),
+            wavy: true.into(),
+        });
+        wavy_scene.finish();
+
+        let wavy_image = renderer.render_scene_to_image(&wavy_scene, device_size(64, 64))?;
+        // (1, 6) and (62, 3) lie on the wavy stroke centerline but outside the 16px top corners.
+        assert_pixel(&wavy_image, 0, 6, BLACK);
+        assert_pixel(&wavy_image, 1, 6, BLACK);
+        assert_pixel(&wavy_image, 62, 3, BLACK);
+        assert_pixel(&wavy_image, 35, 5, RED);
+        assert_pixel(&wavy_image, 36, 6, RED);
+        Ok(())
+    }
+
     #[cfg(all(target_os = "linux", feature = "bench-support"))]
     #[test]
     fn headless_renderer_measures_each_rendered_frame_on_the_gpu() -> anyhow::Result<()> {
@@ -2959,12 +3338,10 @@ mod tests {
         builder.line_to(gpui::point(gpui::px(16.), gpui::px(16.)));
         builder.close();
         let path = builder.build()?;
-        let content_mask = ContentMask {
-            bounds: gpui::Bounds {
-                origin: gpui::point(gpui::px(0.), gpui::px(0.)),
-                size: gpui::size(gpui::px(32.), gpui::px(32.)),
-            },
-        };
+        let content_mask = ContentMask::new(gpui::Bounds {
+            origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+            size: gpui::size(gpui::px(32.), gpui::px(32.)),
+        });
         let mut path_scene = Scene::default();
         path_scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red()));
         path_scene.insert_primitive(PaintedPath::new(
@@ -3122,15 +3499,15 @@ mod tests {
 
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
-        assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
-        assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<Quad>(), 44 * 4);
+        assert_eq!(std::mem::size_of::<Shadow>(), 32 * 4);
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
         assert_eq!(std::mem::size_of::<PathCurve>(), 10 * 4);
-        assert_eq!(std::mem::size_of::<PathPaint>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
-        assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
+        assert_eq!(std::mem::size_of::<PathPaint>(), 32 * 4);
+        assert_eq!(std::mem::size_of::<Underline>(), 20 * 4);
+        assert_eq!(std::mem::size_of::<MonochromeSprite>(), 32 * 4);
+        assert_eq!(std::mem::size_of::<SubpixelSprite>(), 32 * 4);
+        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 28 * 4);
     }
 
     #[test]
@@ -3158,6 +3535,12 @@ mod tests {
                         width: 7.0.into(),
                         height: 8.0.into(),
                     },
+                },
+                corner_radii: Corners {
+                    top_left: 9.0.into(),
+                    top_right: 10.0.into(),
+                    bottom_right: 34.0.into(),
+                    bottom_left: 35.0.into(),
                 },
             },
             background: linear_gradient(
@@ -3217,6 +3600,10 @@ mod tests {
                 6.0_f32.to_bits(),
                 7.0_f32.to_bits(),
                 8.0_f32.to_bits(),
+                9.0_f32.to_bits(),
+                10.0_f32.to_bits(),
+                34.0_f32.to_bits(),
+                35.0_f32.to_bits(),
                 1,
                 1,
                 0,

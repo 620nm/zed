@@ -659,7 +659,7 @@ impl Style {
                     max.y -= self.border_widths.bottom.to_pixels(rem_size);
                 }
 
-                let bounds = match (
+                let mask_bounds = match (
                     self.overflow.x == Overflow::Visible,
                     self.overflow.y == Overflow::Visible,
                 ) {
@@ -679,7 +679,32 @@ impl Style {
                     (false, false) => Bounds::from_corners(min, max),
                 };
 
-                Some(ContentMask { bounds })
+                let corner_radii = if mask_bounds.is_empty() {
+                    Corners::default()
+                } else {
+                    let outer_radii = self
+                        .corner_radii
+                        .to_pixels(rem_size)
+                        .clamp_radii_for_quad_size(bounds.size);
+                    let inset_left = mask_bounds.left() - bounds.left();
+                    let inset_right = bounds.right() - mask_bounds.right();
+                    let inset_top = mask_bounds.top() - bounds.top();
+                    let inset_bottom = bounds.bottom() - mask_bounds.bottom();
+                    Corners {
+                        top_left: (outer_radii.top_left - inset_left.max(inset_top)).max(px(0.)),
+                        top_right: (outer_radii.top_right - inset_right.max(inset_top)).max(px(0.)),
+                        bottom_right: (outer_radii.bottom_right - inset_right.max(inset_bottom))
+                            .max(px(0.)),
+                        bottom_left: (outer_radii.bottom_left - inset_left.max(inset_bottom))
+                            .max(px(0.)),
+                    }
+                    .clamp_radii_for_quad_size(mask_bounds.size)
+                };
+
+                Some(ContentMask {
+                    bounds: mask_bounds,
+                    corner_radii,
+                })
             }
         }
     }

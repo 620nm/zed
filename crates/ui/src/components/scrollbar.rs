@@ -1462,7 +1462,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
         };
 
         let bounds = Bounds::new(self.origin + origin, size);
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
             let capture_phase;
 
             if self.state.read(cx).visible() {
@@ -1560,16 +1560,11 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                             },
                         });
 
-                        window.with_content_mask(
-                            Some(ContentMask {
-                                bounds: *track_bounds,
-                            }),
-                            |window| {
-                                window.paint_quad(fill(painted_bounds, track_color).corner_radii(
-                                    track_corners.clamp_radii_for_quad_size(painted_bounds.size),
-                                ));
-                            },
-                        );
+                        window.with_content_mask(Some(ContentMask::new(*track_bounds)), |window| {
+                            window.paint_quad(fill(painted_bounds, track_color).corner_radii(
+                                track_corners.clamp_radii_for_quad_size(painted_bounds.size),
+                            ));
+                        });
 
                         // Painted separately because the crop would remove a border on the extended quad.
                         if has_border {

@@ -442,12 +442,10 @@ impl StickyHeaders {
                 continue;
             }
 
-            let mask = ContentMask {
-                bounds: Bounds::new(
-                    point(origin.x, clip_top),
-                    size(line.hitbox.size.width, clip_bottom - clip_top),
-                ),
-            };
+            let mask = ContentMask::new(Bounds::new(
+                point(origin.x, clip_top),
+                size(line.hitbox.size.width, clip_bottom - clip_top),
+            ));
             window.with_content_mask(Some(mask), |window| {
                 window.paint_layer(|window| {
                     let gutter_bounds = Bounds::new(
@@ -544,13 +542,10 @@ impl StickyHeaderLine {
         cx: &mut App,
     ) {
         window.with_content_mask(
-            Some(ContentMask {
-                bounds: Bounds::new(
-                    layout.position_map.text_hitbox.bounds.origin
-                        + point(Pixels::ZERO, self.offset),
-                    size(available_text_width, line_height),
-                ),
-            }),
+            Some(ContentMask::new(Bounds::new(
+                layout.position_map.text_hitbox.bounds.origin + point(Pixels::ZERO, self.offset),
+                size(available_text_width, line_height),
+            ))),
             |window| {
                 self.line.draw_with_custom_offset(
                     layout,

@@ -287,7 +287,7 @@ impl MetalRenderer {
             "path_tile_vertex",
             "path_tile_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
         let shadows_pipeline_state = build_pipeline_state(
             &device,
@@ -296,7 +296,7 @@ impl MetalRenderer {
             "shadow_vertex",
             "shadow_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
         let quads_pipeline_state = build_pipeline_state(
             &device,
@@ -305,7 +305,7 @@ impl MetalRenderer {
             "quad_vertex",
             "quad_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
         let opaque_quads_pipeline_state = build_pipeline_state(
             &device,
@@ -314,7 +314,7 @@ impl MetalRenderer {
             "opaque_quad_vertex",
             "opaque_quad_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            false,
+            PipelineBlendMode::Disabled,
         )?;
         let underlines_pipeline_state = build_pipeline_state(
             &device,
@@ -323,7 +323,7 @@ impl MetalRenderer {
             "underline_vertex",
             "underline_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
         let monochrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -332,7 +332,7 @@ impl MetalRenderer {
             "monochrome_sprite_vertex",
             "monochrome_sprite_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
         let polychrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -341,7 +341,7 @@ impl MetalRenderer {
             "polychrome_sprite_vertex",
             "polychrome_sprite_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
         let surfaces_pipeline_state = build_pipeline_state(
             &device,
@@ -350,9 +350,10 @@ impl MetalRenderer {
             "surface_vertex",
             "surface_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
-        // Blending is off so that the transparent output replaces what was drawn beneath it.
+        // Erase destination RGB and alpha by `(1 - mask_alpha)` so rounded mask edges anti-alias
+        // smoothly over the underlying native view.
         let native_views_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -360,7 +361,7 @@ impl MetalRenderer {
             "native_view_vertex",
             "native_view_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            false,
+            PipelineBlendMode::Erase,
         )?;
 
         let depth_write_state = build_depth_stencil_state(&device, true)?;
@@ -918,6 +919,11 @@ impl MetalRenderer {
                 instance_bindings.native_views.offset,
                 SurfaceInputIndex::Surfaces as usize,
             );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.native_views.buffer),
+                instance_bindings.native_views.offset,
+                SurfaceInputIndex::Surfaces as usize,
+            );
             command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::TriangleStrip,
                 0,
@@ -1202,6 +1208,11 @@ impl MetalRenderer {
                 instance_bindings.surfaces.offset,
                 SurfaceInputIndex::Surfaces as usize,
             );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.surfaces.buffer),
+                instance_bindings.surfaces.offset,
+                SurfaceInputIndex::Surfaces as usize,
+            );
         }
 
         for (index, surface) in surfaces.iter().enumerate() {
@@ -1357,6 +1368,15 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
     RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
 }
 
+#[derive(Clone, Copy)]
+enum PipelineBlendMode {
+    Disabled,
+    Alpha,
+    /// Scales destination RGB and alpha by `(1 - src.a)` so a fragment outputting
+    /// `(0, 0, 0, mask_alpha)` erases previously drawn pixels proportionally to `mask_alpha`.
+    Erase,
+}
+
 fn build_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
@@ -1364,7 +1384,7 @@ fn build_pipeline_state(
     vertex_fn_name: &str,
     fragment_fn_name: &str,
     pixel_format: MTLPixelFormat,
-    blending: bool,
+    blend_mode: PipelineBlendMode,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
     let vertex_fn = library
         .newFunctionWithName(&NSString::from_str(vertex_fn_name))
@@ -1380,13 +1400,29 @@ fn build_pipeline_state(
     // SAFETY: Index zero is within the pipeline's color attachment array.
     let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
     color_attachment.setPixelFormat(pixel_format);
-    color_attachment.setBlendingEnabled(blending);
-    color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
-    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    match blend_mode {
+        PipelineBlendMode::Disabled => {
+            color_attachment.setBlendingEnabled(false);
+        }
+        PipelineBlendMode::Alpha => {
+            color_attachment.setBlendingEnabled(true);
+            color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+            color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+            color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+            color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+            color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        }
+        PipelineBlendMode::Erase => {
+            color_attachment.setBlendingEnabled(true);
+            color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+            color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+            color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::Zero);
+            color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::Zero);
+            color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        }
+    }
     descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
 
     device
@@ -1764,7 +1800,7 @@ mod tests {
         let mut scene = Scene::default();
         scene.insert_primitive(gpui::Quad {
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask::new(bounds),
             background: gpui::red().into(),
             ..Default::default()
         });
@@ -1839,7 +1875,7 @@ mod tests {
         scene.insert_primitive(PaintSurface {
             order: 0,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask::new(bounds),
             image_buffer: image_buffer.clone(),
         });
         drop(image_buffer);
