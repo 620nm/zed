@@ -326,11 +326,13 @@ impl Transformation {
         self
     }
 
-    pub(crate) fn into_matrix(
-        self,
-        center: Point<Pixels>,
-        scale_factor: f32,
-    ) -> TransformationMatrix {
+    /// Converts this transformation into a [`TransformationMatrix`] centered on `center`,
+    /// scaling translation offsets by `scale_factor`.
+    ///
+    /// Pass `1.0` for `scale_factor` when building a logical-pixel matrix for
+    /// [`Window::with_element_transformation`], or [`Window::scale_factor`] for device-pixel
+    /// coordinates. Note that `alpha` is not represented in [`TransformationMatrix`].
+    pub fn into_matrix(self, center: Point<Pixels>, scale_factor: f32) -> TransformationMatrix {
         //Note: if you read this as a sequence of matrix multiplications, start from the bottom
         TransformationMatrix::unit()
             .translate(center.scale(scale_factor) + self.translate.scale(scale_factor))

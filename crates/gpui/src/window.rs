@@ -5299,15 +5299,23 @@ impl Window {
         result
     }
 
-    /// Draws the elements in `f` with `transformation` applied to them after layout, on top
-    /// of the current element transformation. The transformation maps the coordinates the
-    /// elements are laid out in to those of their parent, in logical pixels.
+    /// Draws the elements in `f` with `transformation` applied to them after layout, composing
+    /// with any outer element transformation.
     ///
-    /// Within `f`, the content mask is in the transformed coordinates. Content masks
-    /// that applied outside the transformation are approximated by the bounds of the
-    /// region they leave visible there, so use the content mask to skip drawing what isn't
-    /// visible, not to clip.
-    pub(crate) fn with_element_transformation<R>(
+    /// `transformation` maps local laid-out coordinates to parent coordinates in logical pixels.
+    /// Passing `None` or [`TransformationMatrix::unit`] leaves the current transformation
+    /// unchanged.
+    ///
+    /// Within `f`, [`Self::content_mask`] is in local transformed coordinates. Content masks set
+    /// outside the transformation are approximated by the bounds of the region they leave visible
+    /// in local space, so use [`Self::content_mask`] to skip drawing what isn't visible rather
+    /// than to clip.
+    ///
+    /// Custom elements must wrap both `prepaint` and `paint` with the same logical-pixel matrix
+    /// so hitboxes, deferred draws, and cached views stay aligned with painted primitives.
+    ///
+    /// This method should only be called during the prepaint or paint phase of element drawing.
+    pub fn with_element_transformation<R>(
         &mut self,
         transformation: Option<TransformationMatrix>,
         f: impl FnOnce(&mut Self) -> R,
