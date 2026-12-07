@@ -13371,6 +13371,101 @@ mod tests {
     }
 
     #[gpui::test]
+    fn nested_transform_under_outer_rounded_mask_preserves_parent_corners(cx: &mut TestAppContext) {
+        // The same nesting, with the child moved left so it covers window x=[5, 85] and so
+        // reaches the inner clip's left edge at x=10, which cuts through the outer clip's 16px
+        // corners. The window-space mask must keep those corners rounded (radius 16 - 10 = 6,
+        // tangent to the outer arc) rather than squaring them off at the inner edge.
+        draw_transformed(
+            cx,
+            || {
+                div()
+                    .relative()
+                    .size(px(100.))
+                    .rounded(px(16.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .size(px(100.))
+                            .transform(Transformation::translate(point(px(10.), px(0.))))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(px(40.))
+                                    .h(px(100.))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .id("nested-child")
+                                            .w(px(80.))
+                                            .h(px(100.))
+                                            .bg(crate::red())
+                                            .on_click(|_, _, _| {})
+                                            .transform(Transformation::translate(point(
+                                                px(-5.),
+                                                px(0.),
+                                            ))),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            },
+            |window, _| {
+                let scale_factor = window.scale_factor();
+                let expected_radii = Corners {
+                    top_left: px(6.),
+                    top_right: px(0.),
+                    bottom_right: px(0.),
+                    bottom_left: px(6.),
+                };
+
+                let quad = window.rendered_frame.scene.quads[0];
+                assert_eq!(
+                    quad.content_mask.bounds,
+                    scaled_bounds(10., 0., 40., 100., window)
+                );
+                assert_eq!(
+                    quad.content_mask.corner_radii,
+                    expected_radii.scale(scale_factor)
+                );
+
+                let hitbox = transformed_hitbox(window);
+                let window_clip = hitbox
+                    .transformation
+                    .expect("a transformed hitbox")
+                    .window_clip;
+                assert_eq!(
+                    window_clip.bounds,
+                    Bounds::new(point(px(10.), px(0.)), size(px(40.), px(100.)))
+                );
+                assert_eq!(window_clip.corner_radii, expected_radii);
+
+                // These lie inside the inner clip and the child's bounds, but outside the outer
+                // clip's arcs centered on (16, 16) and (16, 84).
+                for outside_parent_arc in [
+                    point(px(10.), px(0.)),
+                    point(px(10.5), px(0.5)),
+                    point(px(10.), px(100.)),
+                    point(px(10.5), px(99.5)),
+                ] {
+                    assert!(!window_clip.contains(outside_parent_arc));
+                    assert!(!hitbox.contains(&outside_parent_arc));
+                    assert!(!hitbox.is_hovered_at(outside_parent_arc, window));
+                }
+                for inside_parent_arc in [
+                    point(px(12.), px(4.)),
+                    point(px(12.), px(96.)),
+                    point(px(30.), px(1.)),
+                ] {
+                    assert!(window_clip.contains(inside_parent_arc));
+                    assert!(hitbox.is_hovered_at(inside_parent_arc, window));
+                }
+            },
+        );
+    }
+
+    #[gpui::test]
     fn transformations_compose_with_their_ancestors_and_deferred_draws(cx: &mut TestAppContext) {
         draw_transformed(
             cx,
