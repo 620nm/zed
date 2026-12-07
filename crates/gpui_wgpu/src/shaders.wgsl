@@ -225,10 +225,14 @@ fn transform_position(position: vec2<f32>, transform: TransformationMatrix) -> v
 // Where a position in the viewport lies within the bounds of a transformed primitive.
 fn untransform_position(position: vec2<f32>, transform: TransformationMatrix) -> vec2<f32> {
     let matrix = transpose(transform.rotation_scale);
+    let det = determinant(matrix);
+    if (!(abs(det) > 0.0)) {
+        return vec2<f32>(0.0);
+    }
     let inverse = mat2x2<f32>(
         vec2<f32>(matrix[1][1], -matrix[0][1]),
         vec2<f32>(-matrix[1][0], matrix[0][0]),
-    ) * (1.0 / determinant(matrix));
+    ) * (1.0 / det);
     return inverse * (position - transform.translation);
 }
 
@@ -433,6 +437,9 @@ fn content_mask_alpha(point: vec2<f32>, mask: ContentMask) -> f32 {
     if (!has_rounded_corners(mask.corner_radii)) {
         return 1.0;
     }
+    if (!(mask.bounds.size.x > 0.0 && mask.bounds.size.y > 0.0)) {
+        return 0.0;
+    }
     let half_size = mask.bounds.size / 2.0;
     let max_radius = max(0.0, min(half_size.x, half_size.y));
     let center = mask.bounds.origin + half_size;
@@ -445,6 +452,62 @@ fn content_mask_alpha(point: vec2<f32>, mask: ContentMask) -> f32 {
     let corner_to_point = abs(center_to_point) - half_size;
     let corner_center_to_point = corner_to_point + corner_radius;
     return saturate(0.5 - quad_sdf_impl(corner_center_to_point, corner_radius));
+}
+
+// Evaluates anti-aliased coverage for a rounded `local_content_mask` under an arbitrary
+// invertible affine `transform` by converting the local SDF into device-pixel distance via
+// the directional gradient `(M^-1)^T * n_local`.
+fn content_mask_alpha_transformed(
+    window_position: vec2<f32>,
+    mask: ContentMask,
+    transform: TransformationMatrix,
+) -> f32 {
+    if (!has_rounded_corners(mask.corner_radii)) {
+        return 1.0;
+    }
+    if (!(mask.bounds.size.x > 0.0 && mask.bounds.size.y > 0.0)) {
+        return 0.0;
+    }
+    let matrix = transpose(transform.rotation_scale);
+    let det = determinant(matrix);
+    if (!(abs(det) > 0.0)) {
+        return 0.0;
+    }
+    let inverse = mat2x2<f32>(
+        vec2<f32>(matrix[1][1], -matrix[0][1]),
+        vec2<f32>(-matrix[1][0], matrix[0][0]),
+    ) * (1.0 / det);
+    let local_position = inverse * (window_position - transform.translation);
+    let half_size = mask.bounds.size / 2.0;
+    let max_radius = max(0.0, min(half_size.x, half_size.y));
+    let center = mask.bounds.origin + half_size;
+    let center_to_point = local_position - center;
+    let corner_radius = clamp(
+        pick_corner_radius(center_to_point, mask.corner_radii),
+        0.0,
+        max_radius,
+    );
+    let corner_to_point = abs(center_to_point) - half_size;
+    let corner_center_to_point = corner_to_point + corner_radius;
+    let local_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+
+    let quadrant_sign = vec2<f32>(
+        select(1.0, -1.0, center_to_point.x < 0.0),
+        select(1.0, -1.0, center_to_point.y < 0.0),
+    );
+    var local_normal: vec2<f32>;
+    if (corner_radius > 0.0 && corner_center_to_point.x > 0.0 && corner_center_to_point.y > 0.0) {
+        local_normal = quadrant_sign * normalize(corner_center_to_point);
+    } else if (corner_center_to_point.x >= corner_center_to_point.y) {
+        local_normal = vec2<f32>(quadrant_sign.x, 0.0);
+    } else {
+        local_normal = vec2<f32>(0.0, quadrant_sign.y);
+    }
+    let grad_len = length(transpose(inverse) * local_normal);
+    if (!(grad_len > 0.0)) {
+        return 0.0;
+    }
+    return saturate(0.5 - local_sdf / grad_len);
 }
 
 // Abstract away the final color transformation based on the
@@ -679,15 +742,21 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // `1.0 / pixel_scale` units.
     var position = input.position.xy;
     var pixel_scale = 1.0;
+    var mask_alpha = content_mask_alpha(input.position.xy, quad.content_mask);
     if (is_transformed(quad.transformation)) {
         if (any(distance_from_clip_rect_impl(position, quad.content_mask.bounds) < vec4<f32>(0.0))) {
             return vec4<f32>(0.0);
         }
         position = untransform_position(position, quad.transformation);
-        if (any(distance_from_clip_rect_impl(position, quad.local_content_mask.bounds) < vec4<f32>(0.0))) {
+        pixel_scale = transformation_scale(quad.transformation);
+        if (has_rounded_corners(quad.local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, quad.local_content_mask, quad.transformation);
+            if (!(mask_alpha > 0.0)) {
+                return vec4<f32>(0.0);
+            }
+        } else if (any(distance_from_clip_rect_impl(position, quad.local_content_mask.bounds) < vec4<f32>(0.0))) {
             return vec4<f32>(0.0);
         }
-        pixel_scale = transformation_scale(quad.transformation);
     }
 
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
@@ -758,7 +827,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // However, that might negatively impact performance in the case of
     // reasonable sizes for rounded corners.
     if (is_within_inner_straight_border && !is_near_rounded_corner) {
-        return blend_color(background, content_mask_alpha(input.position.xy, quad.content_mask));
+        return blend_color(background, mask_alpha);
     }
 
     // Signed distance of the point to the outside edge of the quad's border. It
@@ -996,7 +1065,6 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
         color = over(background, border_color);
     }
 
-    let mask_alpha = content_mask_alpha(input.position.xy, quad.content_mask);
     return blend_color(color, saturate((antialias_threshold - outer_sdf) * pixel_scale) * mask_alpha);
 }
 
@@ -1212,15 +1280,21 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
     // `1.0 / pixel_scale` units.
     var position = input.position.xy;
     var pixel_scale = 1.0;
+    var mask_alpha = content_mask_alpha(input.position.xy, shadow.content_mask);
     if (is_transformed(shadow.transformation)) {
         if (any(distance_from_clip_rect_impl(position, shadow.content_mask.bounds) < vec4<f32>(0.0))) {
             return vec4<f32>(0.0);
         }
         position = untransform_position(position, shadow.transformation);
-        if (any(distance_from_clip_rect_impl(position, shadow.local_content_mask.bounds) < vec4<f32>(0.0))) {
+        pixel_scale = transformation_scale(shadow.transformation);
+        if (has_rounded_corners(shadow.local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, shadow.local_content_mask, shadow.transformation);
+            if (!(mask_alpha > 0.0)) {
+                return vec4<f32>(0.0);
+            }
+        } else if (any(distance_from_clip_rect_impl(position, shadow.local_content_mask.bounds) < vec4<f32>(0.0))) {
             return vec4<f32>(0.0);
         }
-        pixel_scale = transformation_scale(shadow.transformation);
     }
 
     var alpha: f32;
@@ -1242,7 +1316,7 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
         alpha *= saturate(0.5 - element_distance * pixel_scale);
     }
 
-    alpha *= content_mask_alpha(input.position.xy, shadow.content_mask);
+    alpha *= mask_alpha;
     return blend_color(input.color, alpha);
 }
 
@@ -1489,16 +1563,21 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
     // `1.0 / pixel_scale` units.
     var position = input.position.xy;
     var pixel_scale = 1.0;
-    let mask_alpha = content_mask_alpha(input.position.xy, underline.content_mask);
+    var mask_alpha = content_mask_alpha(input.position.xy, underline.content_mask);
     if (is_transformed(underline.transformation)) {
         if (any(distance_from_clip_rect_impl(position, underline.content_mask.bounds) < vec4<f32>(0.0))) {
             return vec4<f32>(0.0);
         }
         position = untransform_position(position, underline.transformation);
-        if (any(distance_from_clip_rect_impl(position, underline.local_content_mask.bounds) < vec4<f32>(0.0))) {
+        pixel_scale = transformation_scale(underline.transformation);
+        if (has_rounded_corners(underline.local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, underline.local_content_mask, underline.transformation);
+            if (!(mask_alpha > 0.0)) {
+                return vec4<f32>(0.0);
+            }
+        } else if (any(distance_from_clip_rect_impl(position, underline.local_content_mask.bounds) < vec4<f32>(0.0))) {
             return vec4<f32>(0.0);
         }
-        pixel_scale = transformation_scale(underline.transformation);
         if (underline.wavy == 0u) {
             let distance = quad_sdf(position, underline.bounds, Corners(0.0, 0.0, 0.0, 0.0));
             return blend_color(input.color, saturate(0.5 - distance * pixel_scale) * input.color.a * mask_alpha);
@@ -1555,11 +1634,18 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
     out.color = hsla_to_rgba(sprite.color);
-    let simple = !has_rounded_corners(sprite.content_mask.corner_radii);
+    let has_local_rounded_mask = is_transformed(sprite.transformation)
+        && has_rounded_corners(sprite.local_content_mask.corner_radii);
+    let simple = !has_rounded_corners(sprite.content_mask.corner_radii)
+        && !has_local_rounded_mask;
     out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask.bounds, sprite.transformation);
     let local_position = unit_vertex * sprite.bounds.size + sprite.bounds.origin;
-    out.local_clip_distances = distance_from_clip_rect_impl(local_position, sprite.local_content_mask.bounds);
+    out.local_clip_distances = select(
+        distance_from_clip_rect_impl(local_position, sprite.local_content_mask.bounds),
+        vec4<f32>(1.0),
+        has_local_rounded_mask,
+    );
     return out;
 }
 
@@ -1577,6 +1663,10 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
         let sprite = load_mono_sprite(input.sprite_id);
         mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
+        if (is_transformed(sprite.transformation)
+            && has_rounded_corners(sprite.local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, sprite.local_content_mask, sprite.transformation);
+        }
     }
 
     return blend_color(input.color, alpha_corrected * mask_alpha);
@@ -1643,15 +1733,21 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     // `1.0 / pixel_scale` units.
     var position = input.position.xy;
     var pixel_scale = 1.0;
+    var mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
     if (is_transformed(sprite.transformation)) {
         if (any(distance_from_clip_rect_impl(position, sprite.content_mask.bounds) < vec4<f32>(0.0))) {
             return vec4<f32>(0.0);
         }
         position = untransform_position(position, sprite.transformation);
-        if (any(distance_from_clip_rect_impl(position, sprite.local_content_mask.bounds) < vec4<f32>(0.0))) {
+        pixel_scale = transformation_scale(sprite.transformation);
+        if (has_rounded_corners(sprite.local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, sprite.local_content_mask, sprite.transformation);
+            if (!(mask_alpha > 0.0)) {
+                return vec4<f32>(0.0);
+            }
+        } else if (any(distance_from_clip_rect_impl(position, sprite.local_content_mask.bounds) < vec4<f32>(0.0))) {
             return vec4<f32>(0.0);
         }
-        pixel_scale = transformation_scale(sprite.transformation);
 
         // The geometry reaches past the sprite to antialias its edges, so the sample is
         // kept within the sprite's tile, away from its neighbors in the atlas.
@@ -1667,7 +1763,6 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }
     let distance = quad_sdf(position, sprite.bounds, sprite.corner_radii);
-    let mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
     return blend_color(color, input.opacity * saturate(0.5 - distance * pixel_scale) * mask_alpha);
 }
 
