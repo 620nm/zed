@@ -25,6 +25,7 @@ unicode-segmentation.workspace = true
 [target.'cfg(target_family = "wasm")'.dependencies]
 accesskit.workspace = true
 gpui.workspace = true
+gpui_util.workspace = true
 scheduler.workspace = true
 parking_lot = { workspace = true, features = ["nightly"] }
 gpui_wgpu.workspace = true
@@ -104,6 +105,7 @@ web-sys = { workspace = true, features = [
 accesskit.workspace = true
 anyhow.workspace = true
 gpui.workspace = true
+gpui_util.workspace = true
 log.workspace = true
 smallvec.workspace = true
 

@@ -8,19 +8,19 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
-    Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
-    DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
-    EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
-    Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
-    Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent,
-    MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path,
-    PathHash, PhysicalKey, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority, PromptButton,
-    PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams,
-    Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
-    ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation, SpriteAnimationId,
-    StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
+    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
+    BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
+    Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
+    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
+    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
+    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
+    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
+    MouseUpEvent, PaintedPath, Path, PathHash, PhysicalKey, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
+    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
+    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
+    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
     SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
@@ -31,11 +31,13 @@ use crate::{
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
 use crate::interactive::TouchEvent;
 use anyhow::{Context as _, Result, anyhow};
-use collections::{FxHashMap, FxHashSet};
 use derive_more::{Deref, DerefMut};
 use futures::channel::oneshot;
-use gpui_util::post_inc;
-use gpui_util::{ResultExt, measure};
+use gpui_util::{
+    ResultExt,
+    collections::{FxHashMap, FxHashSet},
+    measure, post_inc,
+};
 use itertools::FoldWhile::{Continue, Done};
 use itertools::Itertools;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -57,7 +59,7 @@ use std::{
     hash::{Hash, Hasher},
     marker::PhantomData,
     mem,
-    ops::Range,
+    ops::{Add, Div, Range, Sub},
     rc::Rc,
     sync::{
         Arc, Weak,
@@ -874,7 +876,7 @@ impl Hitbox {
 
     /// Whether `position`, in window coordinates, is within the hitbox's bounds and content
     /// mask once they are transformed.
-    fn is_hit_at(&self, position: Point<Pixels>) -> bool {
+    pub(crate) fn is_hit_at(&self, position: Point<Pixels>) -> bool {
         let position = match &self.transformation {
             Some(transformation) => match transformation.window_to_local(position) {
                 Some(position) => position,
@@ -882,9 +884,7 @@ impl Hitbox {
             },
             None => position,
         };
-        self.bounds
-            .intersect(&self.content_mask.bounds)
-            .contains(&position)
+        self.bounds.contains(&position) && self.content_mask.contains(position)
     }
 
     /// Checks if the hitbox is currently hovered. Returns `false` during keyboard input modality
@@ -1149,6 +1149,7 @@ pub(crate) struct Frame {
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
+    pub(crate) painted_images: Vec<RenderImageParams>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1181,6 +1182,7 @@ pub(crate) struct PaintIndex {
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
+    painted_images_index: usize,
 }
 
 impl Frame {
@@ -1205,6 +1207,7 @@ impl Frame {
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
+            painted_images: Vec::new(),
 
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
@@ -1229,6 +1232,7 @@ impl Frame {
         self.input_handlers.clear();
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
+        self.painted_images.clear();
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
@@ -1305,6 +1309,218 @@ impl Frame {
     }
 }
 
+const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
+
+struct ResidentImageTile {
+    texture_id: AtlasTextureId,
+    bytes: usize,
+    last_used_frame: u64,
+    evict_when_inactive: bool,
+}
+
+#[derive(Default)]
+struct InactiveTextureGroup {
+    has_active: bool,
+    max_last_used_frame: u64,
+    tile_bytes_sum: usize,
+    inactive_keys: Vec<RenderImageParams>,
+}
+
+struct WindowImageAtlasCache {
+    frame_counter: u64,
+    max_inactive_bytes: usize,
+    resident_tiles: FxHashMap<RenderImageParams, ResidentImageTile>,
+    live_images: FxHashMap<ImageId, std::sync::Weak<RenderImage>>,
+}
+
+impl WindowImageAtlasCache {
+    fn new(max_inactive_bytes: usize) -> Self {
+        Self {
+            frame_counter: 0,
+            max_inactive_bytes,
+            resident_tiles: FxHashMap::default(),
+            live_images: FxHashMap::default(),
+        }
+    }
+
+    fn record_painted(
+        &mut self,
+        data: &Arc<RenderImage>,
+        frame_index: usize,
+        texture_id: AtlasTextureId,
+        bytes: usize,
+    ) {
+        let params = RenderImageParams {
+            image_id: data.id,
+            frame_index,
+        };
+        self.live_images
+            .entry(data.id)
+            .or_insert_with(|| Arc::downgrade(data));
+        let frame_count = data.frame_count();
+        let evict_when_inactive =
+            frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
+        self.resident_tiles.insert(
+            params,
+            ResidentImageTile {
+                texture_id,
+                bytes,
+                last_used_frame: self.frame_counter,
+                evict_when_inactive,
+            },
+        );
+    }
+
+    fn request_drop(
+        &mut self,
+        data: &RenderImage,
+        sprite_atlas: &dyn PlatformAtlas,
+        rendered_painted: &[RenderImageParams],
+        next_painted: &[RenderImageParams],
+    ) {
+        for frame_index in 0..data.frame_count() {
+            let params = RenderImageParams {
+                image_id: data.id,
+                frame_index,
+            };
+            if rendered_painted.contains(&params) || next_painted.contains(&params) {
+                if let Some(tile) = self.resident_tiles.get_mut(&params) {
+                    tile.evict_when_inactive = true;
+                }
+            } else {
+                self.resident_tiles.remove(&params);
+                sprite_atlas.remove(&AtlasKey::from(params));
+            }
+        }
+        self.prune_dead_live_images();
+    }
+
+    fn finish_frame(
+        &mut self,
+        sprite_atlas: &dyn PlatformAtlas,
+        rendered_painted: &[RenderImageParams],
+    ) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        if self.resident_tiles.is_empty() {
+            return;
+        }
+        let current_frame = self.frame_counter;
+
+        for params in rendered_painted {
+            if let Some(tile) = self.resident_tiles.get_mut(params) {
+                tile.last_used_frame = current_frame;
+            }
+        }
+
+        let live_images = &self.live_images;
+        let mut has_inactive = false;
+        self.resident_tiles.retain(|params, tile| {
+            if tile.last_used_frame == current_frame {
+                return true;
+            }
+            let image_dropped = live_images
+                .get(&params.image_id)
+                .is_some_and(|weak| weak.strong_count() == 0);
+            if tile.evict_when_inactive || image_dropped {
+                sprite_atlas.remove(&AtlasKey::from(*params));
+                return false;
+            }
+            has_inactive = true;
+            true
+        });
+
+        if has_inactive {
+            let mut texture_groups = FxHashMap::<AtlasTextureId, InactiveTextureGroup>::default();
+            for (params, tile) in &self.resident_tiles {
+                let group = texture_groups.entry(tile.texture_id).or_default();
+                if tile.last_used_frame == current_frame {
+                    group.has_active = true;
+                } else {
+                    group.max_last_used_frame = group.max_last_used_frame.max(tile.last_used_frame);
+                    group.tile_bytes_sum = group.tile_bytes_sum.saturating_add(tile.bytes);
+                    group.inactive_keys.push(*params);
+                }
+            }
+
+            let mut total_inactive_bytes = 0usize;
+            let mut inactive_groups = Vec::new();
+            for (texture_id, group) in texture_groups {
+                if group.inactive_keys.is_empty() {
+                    continue;
+                }
+                let retained_bytes = if group.has_active {
+                    group.tile_bytes_sum
+                } else {
+                    match sprite_atlas.texture_bytes(texture_id) {
+                        0 => group.tile_bytes_sum,
+                        bytes => bytes,
+                    }
+                };
+                total_inactive_bytes = total_inactive_bytes.saturating_add(retained_bytes);
+                inactive_groups.push((
+                    group.max_last_used_frame,
+                    retained_bytes,
+                    group.inactive_keys,
+                ));
+            }
+
+            if total_inactive_bytes > self.max_inactive_bytes {
+                inactive_groups.sort_unstable_by_key(|(last_used_frame, _, _)| *last_used_frame);
+                for (_, retained_bytes, keys) in inactive_groups {
+                    if total_inactive_bytes <= self.max_inactive_bytes {
+                        break;
+                    }
+                    for params in keys {
+                        self.resident_tiles.remove(&params);
+                        sprite_atlas.remove(&AtlasKey::from(params));
+                    }
+                    total_inactive_bytes = total_inactive_bytes.saturating_sub(retained_bytes);
+                }
+            }
+        }
+
+        self.prune_dead_live_images();
+    }
+
+    fn reap_dropped_images(
+        &mut self,
+        sprite_atlas: &dyn PlatformAtlas,
+        rendered_painted: &[RenderImageParams],
+        next_painted: &[RenderImageParams],
+    ) {
+        if !self
+            .live_images
+            .values()
+            .any(|weak| weak.strong_count() == 0)
+        {
+            return;
+        }
+        let live_images = &self.live_images;
+        self.resident_tiles.retain(|params, _| {
+            let image_dropped = live_images
+                .get(&params.image_id)
+                .is_some_and(|weak| weak.strong_count() == 0);
+            if !image_dropped || rendered_painted.contains(params) || next_painted.contains(params)
+            {
+                return true;
+            }
+            sprite_atlas.remove(&AtlasKey::from(*params));
+            false
+        });
+        self.prune_dead_live_images();
+    }
+
+    fn prune_dead_live_images(&mut self) {
+        let resident_tiles = &self.resident_tiles;
+        self.live_images.retain(|image_id, weak| {
+            weak.strong_count() > 0
+                || resident_tiles
+                    .keys()
+                    .any(|params| params.image_id == *image_id)
+        });
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 enum InputModality {
     Mouse,
@@ -1322,8 +1538,9 @@ pub struct Window {
     pub(crate) display_observers: SingleSubscriberSet<AnyObserver>,
     is_resizable: bool,
     is_minimizable: bool,
-    last_window_bounds: WindowBounds,
     sprite_atlas: Arc<dyn PlatformAtlas>,
+    image_atlas_cache: WindowImageAtlasCache,
+    last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
@@ -1766,13 +1983,12 @@ impl Window {
             .as_ref()
             .and_then(|titlebar| titlebar.title.clone());
 
-        let active_window_placement = cx.active_window_placement();
         // Explicit bounds only make sense on the display they were computed for.
-        let target_display_id = display_id.or_else(|| {
-            active_window_placement
-                .filter(|_| window_bounds.is_none())
-                .and_then(|(display_id, _)| display_id)
-        });
+        let active_window = cx
+            .active_window()
+            .filter(|_| window_bounds.is_none())
+            .and_then(|handle| cx.windows.get(handle.window_id())?.as_deref());
+        let target_display_id = display_id.or_else(|| active_window.and_then(Window::display_id));
         let display = target_display_id
             .and_then(|display_id| cx.find_display(display_id))
             .or_else(|| cx.primary_display());
@@ -1780,11 +1996,12 @@ impl Window {
             .as_ref()
             .map(|display| display.id())
             .or(target_display_id);
-        let active_window_bounds = active_window_placement
-            .filter(|(active_display_id, _)| *active_display_id == display_id)
-            .map(|(_, bounds)| bounds);
-        let window_bounds = window_bounds
-            .unwrap_or_else(|| default_bounds(active_window_bounds, display.as_deref()));
+        let window_bounds = window_bounds.unwrap_or_else(|| {
+            let active_window_bounds = active_window
+                .filter(|window| window.display_id() == display_id)
+                .map(Window::window_bounds);
+            default_bounds(active_window_bounds, display.as_deref())
+        });
         let mut platform_window = cx.platform.open_window(
             handle,
             WindowParams {
@@ -2322,6 +2539,8 @@ impl Window {
                         if !active {
                             // An inactive window is not told when keys are released.
                             window.pressed_keys.clear();
+                        } else if let Some(tabs) = window.platform_window.tabbed_windows() {
+                            SystemWindowTabController::sync_tab_group(cx, tabs);
                         }
                         window.modifiers = window.platform_window.modifiers();
                         window.capslock = window.platform_window.capslock();
@@ -2530,8 +2749,9 @@ impl Window {
             display_observers: SingleSubscriberSet::new(),
             is_resizable,
             is_minimizable,
-            last_window_bounds: window_bounds,
             sprite_atlas,
+            image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
+            last_atlas_scale_factor: scale_factor,
             text_system,
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
@@ -2630,27 +2850,200 @@ pub struct DispatchEventResult {
 }
 
 /// Indicates which region of the window is visible. Content falling outside of this mask will not be
-/// rendered. Currently, only rectangular content masks are supported, but we give the mask its own type
-/// to leave room to support more complex shapes in the future.
+/// rendered. Masks are rectangular with optional rounded corners.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
-    /// The bounds
+    /// The rectangular bounds of the mask.
     pub bounds: Bounds<P>,
+    /// The corner radii of the mask.
+    pub corner_radii: Corners<P>,
+}
+
+impl<P: Clone + Debug + Default + PartialEq> ContentMask<P> {
+    /// Creates a rectangular content mask with no rounded corners.
+    pub fn new(bounds: Bounds<P>) -> Self {
+        Self {
+            bounds,
+            corner_radii: Corners::default(),
+        }
+    }
+
+    /// Creates a content mask with the given bounds and corner radii.
+    pub const fn rounded(bounds: Bounds<P>, corner_radii: Corners<P>) -> Self {
+        Self {
+            bounds,
+            corner_radii,
+        }
+    }
+}
+
+impl<P> ContentMask<P>
+where
+    P: Ord
+        + Add<P, Output = P>
+        + Sub<Output = P>
+        + Div<f32, Output = P>
+        + Copy
+        + Debug
+        + Default
+        + PartialEq,
+{
+    /// Intersect the content mask with the given content mask.
+    ///
+    /// Nested masks approximate the intersection as one rounded rectangle, preserving only rounded
+    /// corners coincident with the intersected bounds.
+    pub fn intersect(&self, other: &Self) -> Self {
+        let bounds = self.bounds.intersect(&other.bounds);
+        if bounds.is_empty() {
+            return ContentMask {
+                bounds,
+                corner_radii: Corners::default(),
+            };
+        }
+
+        // Compare the input edges directly rather than re-deriving them from
+        // `bounds` so floating-point subtraction/addition does not drop a surviving corner.
+        let self_left = self.bounds.left() >= other.bounds.left();
+        let self_right = self.bounds.right() <= other.bounds.right();
+        let self_top = self.bounds.top() >= other.bounds.top();
+        let self_bottom = self.bounds.bottom() <= other.bounds.bottom();
+
+        let other_left = other.bounds.left() >= self.bounds.left();
+        let other_right = other.bounds.right() <= self.bounds.right();
+        let other_top = other.bounds.top() >= self.bounds.top();
+        let other_bottom = other.bounds.bottom() <= self.bounds.bottom();
+
+        let zero = P::default();
+        let corner_radius =
+            |self_matches: bool, self_radius: P, other_matches: bool, other_radius: P| {
+                let self_radius = if self_matches {
+                    cmp::max(self_radius, zero)
+                } else {
+                    zero
+                };
+                let other_radius = if other_matches {
+                    cmp::max(other_radius, zero)
+                } else {
+                    zero
+                };
+                cmp::max(self_radius, other_radius)
+            };
+
+        let corner_radii = Corners {
+            top_left: corner_radius(
+                self_left && self_top,
+                self.corner_radii.top_left,
+                other_left && other_top,
+                other.corner_radii.top_left,
+            ),
+            top_right: corner_radius(
+                self_right && self_top,
+                self.corner_radii.top_right,
+                other_right && other_top,
+                other.corner_radii.top_right,
+            ),
+            bottom_right: corner_radius(
+                self_right && self_bottom,
+                self.corner_radii.bottom_right,
+                other_right && other_bottom,
+                other.corner_radii.bottom_right,
+            ),
+            bottom_left: corner_radius(
+                self_left && self_bottom,
+                self.corner_radii.bottom_left,
+                other_left && other_bottom,
+                other.corner_radii.bottom_left,
+            ),
+        }
+        .clamp_radii_for_quad_size(bounds.size);
+
+        ContentMask {
+            bounds,
+            corner_radii,
+        }
+    }
 }
 
 impl ContentMask<Pixels> {
     /// Scale the content mask's pixel units by the given scaling factor.
     pub fn scale(&self, factor: f32) -> ContentMask<ScaledPixels> {
+        let bounds = self.bounds.scale(factor);
+        let corner_radii = if self.bounds.is_empty() || bounds.is_empty() || factor <= 0.0 {
+            Corners::default()
+        } else {
+            self.corner_radii
+                .map(|radius| (*radius).max(px(0.0)))
+                .scale(factor)
+                .clamp_radii_for_quad_size(bounds.size)
+        };
         ContentMask {
-            bounds: self.bounds.scale(factor),
+            bounds,
+            corner_radii,
         }
     }
 
-    /// Intersect the content mask with the given content mask.
-    pub fn intersect(&self, other: &Self) -> Self {
-        let bounds = self.bounds.intersect(&other.bounds);
-        ContentMask { bounds }
+    /// Checks whether the given point falls inside this content mask, taking rounded corners into
+    /// account.
+    pub fn contains(&self, point: Point<Pixels>) -> bool {
+        if !self.bounds.contains(&point) {
+            return false;
+        }
+        if self.corner_radii == Corners::default() {
+            return true;
+        }
+
+        let radii = self
+            .corner_radii
+            .clamp_radii_for_quad_size(self.bounds.size);
+        let left = self.bounds.left();
+        let right = self.bounds.right();
+        let top = self.bounds.top();
+        let bottom = self.bounds.bottom();
+
+        let corner_circle = if radii.top_left > px(0.0)
+            && point.x < left + radii.top_left
+            && point.y < top + radii.top_left
+        {
+            Some((
+                Point::new(left + radii.top_left, top + radii.top_left),
+                radii.top_left,
+            ))
+        } else if radii.top_right > px(0.0)
+            && point.x > right - radii.top_right
+            && point.y < top + radii.top_right
+        {
+            Some((
+                Point::new(right - radii.top_right, top + radii.top_right),
+                radii.top_right,
+            ))
+        } else if radii.bottom_right > px(0.0)
+            && point.x > right - radii.bottom_right
+            && point.y > bottom - radii.bottom_right
+        {
+            Some((
+                Point::new(right - radii.bottom_right, bottom - radii.bottom_right),
+                radii.bottom_right,
+            ))
+        } else if radii.bottom_left > px(0.0)
+            && point.x < left + radii.bottom_left
+            && point.y > bottom - radii.bottom_left
+        {
+            Some((
+                Point::new(left + radii.bottom_left, bottom - radii.bottom_left),
+                radii.bottom_left,
+            ))
+        } else {
+            None
+        };
+
+        if let Some((center, radius)) = corner_circle {
+            let delta_x = (point.x - center.x).0;
+            let delta_y = (point.y - center.y).0;
+            delta_x * delta_x + delta_y * delta_y <= radius.0 * radius.0
+        } else {
+            true
+        }
     }
 }
 
@@ -2981,10 +3374,6 @@ impl Window {
         self.platform_window.window_bounds()
     }
 
-    pub(crate) fn last_window_bounds(&self) -> WindowBounds {
-        self.last_window_bounds
-    }
-
     pub(crate) fn display_id(&self) -> Option<DisplayId> {
         self.display_id
     }
@@ -3263,9 +3652,8 @@ impl Window {
             }
         }
         self.viewport_size = self.platform_window.content_size();
-        self.last_window_bounds = self.platform_window.window_bounds();
         self.platform_window.a11y_update_window_bounds();
-        cx.sync_window_update_entry(self);
+        cx.sync_window_update_display(self);
         self.mouse_position = self.platform_window.mouse_position();
 
         self.refresh();
@@ -3577,6 +3965,32 @@ impl Window {
         self.platform_window.set_document_path(path);
     }
 
+    /// Returns whether `preview_file` can show a preview in this window.
+    pub fn can_preview_files(&self) -> bool {
+        self.platform_window.can_preview_files()
+    }
+
+    /// Shows the platform's preview of a local file. Does nothing on platforms without one.
+    /// Previewing the same file again closes the preview, and so do single-keystroke
+    /// bindings for `toggle_action` while the preview has focus.
+    /// On macOS, calls made during a key repeat are ignored, so holding the shortcut
+    /// doesn't reopen the preview it just closed.
+    pub fn preview_file(&self, path: &std::path::Path, toggle_action: &dyn Action) {
+        // `Window::bindings_for_action` uses the stack from building the frame, which is
+        // empty in an action handler, so look up the focused element's contexts instead.
+        let dismiss_keystrokes = self
+            .rendered_frame
+            .dispatch_tree
+            .bindings_for_action(toggle_action, &self.context_stack())
+            .into_iter()
+            .filter_map(|binding| match binding.keystrokes() {
+                [keystroke] => Some(keystroke.clone()),
+                _ => None,
+            })
+            .collect();
+        self.platform_window.preview_file(path, dismiss_keystrokes);
+    }
+
     /// Determine the display on which the window is visible.
     pub fn display(&self, cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
         cx.platform
@@ -3760,15 +4174,38 @@ impl Window {
         exclusions.sort_unstable_by_key(|span| span.start);
 
         let mut paint_span = |start, end| {
-            self.next_frame.scene.insert_primitive(Underline {
-                content_mask: ContentMask {
-                    bounds: Bounds::from_corners(
-                        point(start, bounds.top()),
-                        point(end, bounds.bottom()),
+            let span = if underline.wavy.as_bool() {
+                // Keep `underline.bounds` intact so the shader's sine wave phase stays
+                // continuous across excluded spans, while keeping outer mask edges intact
+                // so surviving rounded corners are preserved.
+                let clip_left = if start == bounds.left() {
+                    underline.content_mask.bounds.left()
+                } else {
+                    start
+                };
+                let clip_right = if end == bounds.right() {
+                    underline.content_mask.bounds.right()
+                } else {
+                    end
+                };
+                let horizontal_clip = ContentMask::new(Bounds::from_corners(
+                    point(clip_left, underline.content_mask.bounds.top()),
+                    point(clip_right, underline.content_mask.bounds.bottom()),
+                ));
+                Underline {
+                    content_mask: underline.content_mask.intersect(&horizontal_clip),
+                    ..underline
+                }
+            } else {
+                Underline {
+                    bounds: Bounds::new(
+                        point(start, underline.bounds.origin.y),
+                        size(end - start, underline.bounds.size.height),
                     ),
-                },
-                ..underline
-            });
+                    ..underline
+                }
+            };
+            self.next_frame.scene.insert_primitive(span);
         };
         let mut start = bounds.left();
         for exclusion in exclusions {
@@ -3848,19 +4285,32 @@ impl Window {
     }
 
     #[inline]
-    fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
+    fn snap_content_mask(&self, mask: ContentMask<Pixels>) -> ContentMask<ScaledPixels> {
+        let bounds = self.cover_bounds(mask.bounds);
+        let corner_radii = if bounds.is_empty() {
+            Corners::default()
+        } else {
+            mask.corner_radii
+                .map(|radius| (*radius).max(px(0.0)))
+                .scale(self.scale_factor())
+                .clamp_radii_for_quad_size(bounds.size)
+        };
         ContentMask {
-            bounds: self.cover_bounds(self.window_content_mask().bounds),
+            bounds,
+            corner_radii,
         }
+    }
+
+    #[inline]
+    fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
+        self.snap_content_mask(self.window_content_mask())
     }
 
     /// The content mask in the coordinates the elements are laid out in, which clips
     /// transformed primitives in their own space.
     #[inline]
     fn snapped_local_content_mask(&self) -> ContentMask<ScaledPixels> {
-        ContentMask {
-            bounds: self.cover_bounds(self.content_mask().bounds),
-        }
+        self.snap_content_mask(self.content_mask())
     }
 
     /// Call to prevent the default action of an event. Currently only used to prevent
@@ -3874,21 +4324,41 @@ impl Window {
         self.default_prevented
     }
 
-    /// Determine whether the given action is available along the dispatch path to the currently focused element.
+    /// Determine whether the given action is available along the dispatch path to the currently
+    /// focused element, or is handled by a global action listener.
     pub fn is_action_available(&self, action: &dyn Action, cx: &App) -> bool {
         let node_id =
             self.focus_node_id_in_rendered_frame(self.focused(cx).map(|handle| handle.id));
-        self.rendered_frame
-            .dispatch_tree
-            .is_action_available(action, node_id)
+        self.is_action_available_on_node(action, node_id, cx)
     }
 
-    /// Determine whether the given action is available along the dispatch path to the given focus_handle.
-    pub fn is_action_available_in(&self, action: &dyn Action, focus_handle: &FocusHandle) -> bool {
-        let node_id = self.focus_node_id_in_rendered_frame(Some(focus_handle.id));
+    /// Determine whether the given action is available along the dispatch path to the given
+    /// focus_handle, or is handled by a global action listener. Returns false if the focus_handle
+    /// was not rendered in the last frame, since actions can't be dispatched to it.
+    pub fn is_action_available_in(
+        &self,
+        action: &dyn Action,
+        focus_handle: &FocusHandle,
+        cx: &App,
+    ) -> bool {
+        self.rendered_frame
+            .dispatch_tree
+            .focusable_node_id(focus_handle.id)
+            .is_some_and(|node_id| self.is_action_available_on_node(action, node_id, cx))
+    }
+
+    fn is_action_available_on_node(
+        &self,
+        action: &dyn Action,
+        node_id: DispatchNodeId,
+        cx: &App,
+    ) -> bool {
         self.rendered_frame
             .dispatch_tree
             .is_action_available(action, node_id)
+            || cx
+                .global_action_listeners
+                .contains_key(&action.as_any().type_id())
     }
 
     /// The position of the mouse relative to the window.
@@ -4017,6 +4487,15 @@ impl Window {
                 .as_mut()
                 .unwrap()
                 .clear_if_scale_factor_changed(self.scale_factor);
+            if self.scale_factor != self.last_atlas_scale_factor && self.refreshing {
+                let scale_factor = self.scale_factor;
+                self.sprite_atlas.remove_where(&mut |key| match key {
+                    AtlasKey::Glyph(params) => params.scale_factor != scale_factor,
+                    AtlasKey::Svg(_) => true,
+                    AtlasKey::Image(_) => false,
+                });
+                self.last_atlas_scale_factor = scale_factor;
+            }
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
             {
@@ -4072,6 +4551,10 @@ impl Window {
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
         self.next_frame.clear();
+        self.image_atlas_cache.finish_frame(
+            self.sprite_atlas.as_ref(),
+            &self.rendered_frame.painted_images,
+        );
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
         let mut focus_before_listeners = self.focus;
@@ -4639,6 +5122,7 @@ impl Window {
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
+            painted_images_index: self.next_frame.painted_images.len(),
         }
     }
 
@@ -4685,6 +5169,10 @@ impl Window {
         self.next_frame.scene.replay(
             range.start.scene_index..range.end.scene_index,
             &self.rendered_frame.scene,
+        );
+        self.next_frame.painted_images.extend_from_slice(
+            &self.rendered_frame.painted_images
+                [range.start.painted_images_index..range.end.painted_images_index],
         );
     }
 
@@ -4847,8 +5335,7 @@ impl Window {
             window_to_local,
             window_clip,
         });
-        self.content_mask_stack
-            .push(ContentMask { bounds: local_mask });
+        self.content_mask_stack.push(ContentMask::new(local_mask));
         let result = f(self);
         self.content_mask_stack.pop();
         self.element_transformation = previous_transformation;
@@ -4938,15 +5425,12 @@ impl Window {
     /// Obtain the current content mask. This method should only be called during element drawing.
     pub fn content_mask(&self) -> ContentMask<Pixels> {
         self.invalidator.debug_assert_paint_or_prepaint();
-        self.content_mask_stack
-            .last()
-            .cloned()
-            .unwrap_or_else(|| ContentMask {
-                bounds: Bounds {
-                    origin: Point::default(),
-                    size: self.viewport_size,
-                },
+        self.content_mask_stack.last().cloned().unwrap_or_else(|| {
+            ContentMask::new(Bounds {
+                origin: Point::default(),
+                size: self.viewport_size,
             })
+        })
     }
 
     /// The current content mask in window coordinates, the bounds of what it leaves visible
@@ -4954,12 +5438,9 @@ impl Window {
     fn window_content_mask(&self) -> ContentMask<Pixels> {
         let content_mask = self.content_mask();
         match &self.element_transformation {
-            Some(transformation) => ContentMask {
-                bounds: transformation.window_clip.intersect(&transform_bounds(
-                    &transformation.local_to_window,
-                    content_mask.bounds,
-                )),
-            },
+            Some(transformation) => ContentMask::new(transformation.window_clip.intersect(
+                &transform_bounds(&transformation.local_to_window, content_mask.bounds),
+            )),
             None => content_mask,
         }
     }
@@ -5378,12 +5859,15 @@ impl Window {
             return;
         }
 
+        // Splitting relies on replacing `content_mask.bounds` with sub-rectangles, which cannot
+        // preserve a rounded outer clip; quads under a rounded mask skip the opaque pass anyway.
+        let has_rounded_mask = quad.content_mask.corner_radii != Corners::default();
         let is_rectangle =
             quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
         // Content masks are in window coordinates, so a transformed quad can't be split
         // with them.
         let is_transformed = quad.transformation != TransformationMatrix::unit();
-        if (has_background && is_rectangle) || is_transformed {
+        if (has_background && is_rectangle) || is_transformed || has_rounded_mask {
             self.next_frame.scene.insert_primitive(quad);
             return;
         }
@@ -5421,9 +5905,7 @@ impl Window {
 
         if has_background {
             self.next_frame.scene.insert_primitive(Quad {
-                content_mask: ContentMask {
-                    bounds: quad.content_mask.bounds.intersect(&inner_bounds),
-                },
+                content_mask: ContentMask::new(quad.content_mask.bounds.intersect(&inner_bounds)),
                 border_widths: Edges::default(),
                 corner_radii: Corners::default(),
                 ..quad
@@ -5455,9 +5937,7 @@ impl Window {
 
         for strip in strips {
             self.next_frame.scene.insert_primitive(Quad {
-                content_mask: ContentMask {
-                    bounds: quad.content_mask.bounds.intersect(&strip),
-                },
+                content_mask: ContentMask::new(quad.content_mask.bounds.intersect(&strip)),
                 ..strip_quad
             });
         }
@@ -5788,12 +6268,10 @@ impl Window {
         let local_content_mask = if transformation == TransformationMatrix::unit() {
             self.snapped_local_content_mask()
         } else {
-            ContentMask {
-                bounds: Bounds::from_corners(
-                    point(ScaledPixels(f32::MIN), ScaledPixels(f32::MIN)),
-                    point(ScaledPixels(f32::MAX), ScaledPixels(f32::MAX)),
-                ),
-            }
+            ContentMask::new(Bounds::from_corners(
+                point(ScaledPixels(f32::MIN), ScaledPixels(f32::MIN)),
+                point(ScaledPixels(f32::MAX), ScaledPixels(f32::MAX)),
+            ))
         };
         let sprite = MonochromeSprite {
             order: 0,
@@ -5847,12 +6325,16 @@ impl Window {
             image_id: data.id,
             frame_index,
         };
+        let frame_size = data.size(frame_index);
+        let tile_bytes = (frame_size.width.0.max(0) as usize)
+            .saturating_mul(frame_size.height.0.max(0) as usize)
+            .saturating_mul(4);
 
         let tile = self
             .sprite_atlas
-            .get_or_insert_with(params.into(), &mut || {
+            .get_or_insert_with(AtlasKey::from(params), &mut || {
                 Ok(Some((
-                    data.size(frame_index),
+                    frame_size,
                     Cow::Borrowed(
                         data.as_bytes(frame_index)
                             .expect("It's the caller's job to pass a valid frame index"),
@@ -5860,6 +6342,18 @@ impl Window {
                 )))
             })?
             .expect("Callback above only returns Some");
+
+        let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
+            self.sprite_atlas
+                .texture_bytes(tile.texture_id)
+                .max(tile_bytes)
+        } else {
+            tile_bytes
+        };
+
+        self.next_frame.painted_images.push(params);
+        self.image_atlas_cache
+            .record_painted(&data, frame_index, tile.texture_id, frame_bytes);
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -5968,16 +6462,42 @@ impl Window {
 
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
-        for frame_index in 0..data.frame_count() {
-            let params = RenderImageParams {
-                image_id: data.id,
-                frame_index,
-            };
-
-            self.sprite_atlas.remove(&params.into());
-        }
+        self.image_atlas_cache.request_drop(
+            &data,
+            self.sprite_atlas.as_ref(),
+            &self.rendered_frame.painted_images,
+            &self.next_frame.painted_images,
+        );
 
         Ok(())
+    }
+
+    pub(crate) fn reap_dropped_images(&mut self) {
+        self.image_atlas_cache.reap_dropped_images(
+            self.sprite_atlas.as_ref(),
+            &self.rendered_frame.painted_images,
+            &self.next_frame.painted_images,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_inactive_image_atlas_bytes(&mut self, max_bytes: usize) {
+        self.image_atlas_cache.max_inactive_bytes = max_bytes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_atlas_key(&self, key: &AtlasKey) -> bool {
+        self.sprite_atlas.contains(key)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[expect(missing_docs)]
+    pub fn has_image_frame_atlas_entry(&self, image_id: ImageId, frame_index: usize) -> bool {
+        self.sprite_atlas
+            .contains(&AtlasKey::from(RenderImageParams {
+                image_id,
+                frame_index,
+            }))
     }
 
     /// Returns whether every frame of an image is present in the sprite atlas.
@@ -8809,23 +9329,30 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
 #[cfg(test)]
 mod tests {
     use std::{
+        borrow::Cow,
         cell::{Cell, RefCell},
         path::PathBuf,
         rc::Rc,
+        sync::Arc,
         time::Duration,
     };
 
+    use smallvec::SmallVec;
+
+    use crate::executor::TaskExt as _;
     use crate::{
-        AnyWindowHandle, App, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds,
-        ContentMask, Context, CursorStyle, DispatchPhase, DragMoveEvent, Empty,
-        ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle, Hitbox,
-        InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
-        LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-        PhysicalKey, Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
+        AnyWindowHandle, App, AppContext as _, AtlasKey, BackGestureEvent, BackGesturePhase,
+        Bounds, ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase,
+        DragMoveEvent, Empty, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths,
+        FileDropEvent, FocusHandle, FontId, GlyphId, Hitbox, InputEvent as _,
+        InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, LongPressEvent,
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PhysicalKey,
+        Pixels, PlatformAtlas as _, PlatformInput, Point, Render, RenderGlyphParams, RenderImage,
+        RenderSvgParams, RequestFrameOptions, ScaledPixels, SharedString,
         StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
         TouchEvent, TouchId, TouchPhase, Transformation, TransformationMatrix, Underline,
-        UnderlineStyle, Window, WindowAppearance, WindowOptions, canvas, div, hsla, point, px,
-        radians, size,
+        UnderlineStyle, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla,
+        point, prelude::FluentBuilder as _, px, radians, size,
     };
 
     #[gpui::test]
@@ -9059,7 +9586,7 @@ mod tests {
             let window = cx
                 .app
                 .borrow_mut()
-                .open_window(
+                .open_window_sync(
                     WindowOptions {
                         inactive_frame_interval: Some(Duration::from_secs(3600)),
                         ..Default::default()
@@ -9166,7 +9693,7 @@ mod tests {
         let window = cx
             .app
             .borrow_mut()
-            .open_window(
+            .open_window_sync(
                 WindowOptions {
                     // Keep the throttle closed without depending on short
                     // wall-clock deadlines.
@@ -9413,7 +9940,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_window_opened_from_bounds_observer_uses_new_bounds(cx: &mut TestAppContext) {
+    async fn test_window_opened_from_bounds_observer_uses_new_bounds(cx: &mut TestAppContext) {
         use crate::Subscription;
 
         struct BoundsObserver {
@@ -9431,10 +9958,9 @@ mod tests {
             let opened_window = opened_window.clone();
             move |window, cx| BoundsObserver {
                 _subscription: cx.observe_window_bounds(window, move |_, _, cx| {
-                    let handle = cx
-                        .open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView))
-                        .unwrap();
-                    opened_window.set(Some(AnyWindowHandle::from(handle)));
+                    opened_window.set(Some(
+                        cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView)),
+                    ));
                 }),
             }
         });
@@ -9447,7 +9973,9 @@ mod tests {
 
         let opened_window = opened_window
             .take()
-            .expect("bounds observer should have opened a window");
+            .expect("bounds observer should have requested a window")
+            .await
+            .expect("requested window should open");
         let opened_size = opened_window
             .update(cx, |_, window, _| window.bounds().size)
             .unwrap();
@@ -9693,52 +10221,139 @@ mod tests {
 
     struct OpensWindowOnPaint {
         opened: Rc<Cell<bool>>,
+        synchronous: bool,
     }
 
     impl Render for OpensWindowOnPaint {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let opened = self.opened.clone();
+            let synchronous = self.synchronous;
             div()
                 .size_full()
                 .child(canvas(
                     |_, _, _| {},
                     move |_, _, _window, cx| {
                         if !opened.replace(true) {
-                            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView))
-                                .unwrap();
+                            if synchronous {
+                                cx.open_window_sync(WindowOptions::default(), |_, cx| {
+                                    cx.new(|_| EmptyView)
+                                })
+                                .expect("open nested window");
+                            } else {
+                                cx.open_window(WindowOptions::default(), |_, cx| {
+                                    cx.new(|_| EmptyView)
+                                })
+                                .detach_and_log_err(cx);
+                            }
                         }
                     },
                 ))
-                // Siblings painted after the canvas: their elements were
-                // allocated in the arena before the nested draw, so they detect
-                // a mid-draw arena clear when painted afterwards.
                 .child(div().child("after"))
         }
     }
 
-    /// Opening a window synchronously draws it and requests an element arena
-    /// clear. When that happens from within another window's draw (here: from
-    /// an element's paint), the clear must be deferred until the outer draw
-    /// finishes, or the outer draw's arena-allocated elements would be freed
-    /// out from under it.
     #[test]
-    fn test_window_opened_during_draw_defers_arena_clear() {
+    fn test_window_requested_during_draw() {
         let mut cx = TestAppContext::single();
 
         let opened = Rc::new(Cell::new(false));
-        // add_window draws once, which runs the nested open_window mid-draw.
+        // add_window draws once, which requests the second window mid-draw.
         let window = cx.add_window({
             let opened = opened.clone();
-            move |_, _| OpensWindowOnPaint { opened }
+            move |_, _| OpensWindowOnPaint {
+                opened,
+                synchronous: false,
+            }
+        });
+
+        assert!(opened.get());
+        assert_eq!(cx.windows().len(), 1);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+    }
+
+    #[test]
+    fn test_window_opened_during_draw_defers_arena_clear() {
+        let mut cx = TestAppContext::single();
+        let opened = Rc::new(Cell::new(false));
+        let window = cx.add_window({
+            let opened = opened.clone();
+            move |_, _| OpensWindowOnPaint {
+                opened,
+                synchronous: true,
+            }
         });
 
         assert!(opened.get());
         assert_eq!(cx.windows().len(), 2);
-
-        // The deferred clear must actually run once the outer draw unwinds:
-        // subsequent draws of both windows work against a fresh arena.
         cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_open_window_cascades_after_active_window_update(cx: &mut TestAppContext) {
+        let first = cx.open_window(size(px(300.), px(300.)), |_, _| EmptyView);
+        first
+            .update(cx, |_, window, _| window.activate_window())
+            .expect("first window exists");
+        let first_bounds = first
+            .update(cx, |_, window, _| window.window_bounds())
+            .expect("first window exists");
+        let task = first
+            .update(cx, |_, _, cx| {
+                assert_eq!(cx.active_window(), Some(first.into()));
+                let task = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView));
+                assert_eq!(cx.windows().len(), 1);
+                task
+            })
+            .expect("first window exists");
+        let second = task.await.expect("second window opens");
+        assert_eq!(cx.windows().len(), 2);
+        let second_bounds = second
+            .update(cx, |_, window, _| window.window_bounds())
+            .expect("second window exists");
+
+        assert!(matches!(second_bounds, WindowBounds::Windowed(_)));
+        assert_eq!(
+            second_bounds.get_bounds().size,
+            first_bounds.get_bounds().size
+        );
+        assert_eq!(
+            second_bounds.get_bounds().origin,
+            first_bounds.get_bounds().origin + point(px(25.), px(25.))
+        );
+    }
+
+    #[gpui::test]
+    fn test_dropped_open_window_task_does_not_create_window(cx: &mut TestAppContext) {
+        let task =
+            cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView)));
+        drop(task);
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+    }
+
+    #[gpui::test]
+    fn test_dropping_completed_open_window_task_keeps_window(cx: &mut TestAppContext) {
+        let task =
+            cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView)));
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        drop(task);
+        assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_async_app_open_window(cx: &mut TestAppContext) {
+        let async_app = cx.update(|cx| cx.to_async());
+        let task = async_app.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView));
+        drop(async_app);
+        assert!(cx.windows().is_empty());
+        let window = task.await.expect("window opens without retaining AsyncApp");
+        assert_eq!(cx.windows(), vec![window.into()]);
     }
 
     #[test]
@@ -10847,7 +11462,23 @@ mod tests {
                                 .collect::<Vec<_>>();
                             assert_eq!(underline_device_columns(underlines), expected);
                             for underline in underlines {
-                                assert_same_underline_geometry(underline, &original[0]);
+                                if wavy {
+                                    assert_same_underline_geometry(underline, &original[0]);
+                                } else {
+                                    assert_eq!(
+                                        underline.bounds.origin.y,
+                                        original[0].bounds.origin.y
+                                    );
+                                    assert_eq!(
+                                        underline.bounds.size.height,
+                                        original[0].bounds.size.height
+                                    );
+                                    assert_eq!(underline.content_mask, original[0].content_mask);
+                                    assert_eq!(underline.thickness, original[0].thickness);
+                                    assert_eq!(underline.wavy, original[0].wavy);
+                                    assert_eq!(underline.color, original[0].color);
+                                    assert_eq!(underline.pad, original[0].pad);
+                                }
                             }
                         }
                     }
@@ -10901,9 +11532,10 @@ mod tests {
             let scale = window.scale_factor();
             let original_mask = window.content_mask();
             let original_opacity = window.element_opacity();
-            let mask = ContentMask {
-                bounds: Bounds::from_corners(point(px(4.), px(10.)), point(px(16.), px(12.))),
-            };
+            let mask = ContentMask::new(Bounds::from_corners(
+                point(px(4.), px(10.)),
+                point(px(16.), px(12.)),
+            ));
             let style = UnderlineStyle {
                 thickness: px(2.),
                 color: Some(hsla(0.25, 0.5, 0.75, 0.5)),
@@ -11002,9 +11634,10 @@ mod tests {
     #[gpui::test]
     fn test_empty_content_masks_remain_empty_when_snapped(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
-            let viewport = ContentMask {
-                bounds: Bounds::from_corners(point(px(20.), px(20.)), point(px(100.), px(100.))),
-            };
+            let viewport = ContentMask::new(Bounds::from_corners(
+                point(px(20.), px(20.)),
+                point(px(100.), px(100.)),
+            ));
             for fraction in [0., 0.25, 0.5, 0.75] {
                 for bounds in [
                     Bounds::new(point(px(30.), px(120. + fraction)), size(px(40.), px(20.))),
@@ -11023,7 +11656,7 @@ mod tests {
                     ),
                 ] {
                     window.with_content_mask(Some(viewport), |window| {
-                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
                             assert!(window.content_mask().bounds.is_empty());
                             assert!(
                                 window.snapped_content_mask().bounds.is_empty(),
@@ -11049,7 +11682,7 @@ mod tests {
     fn test_nonempty_content_masks_keep_covering_fractional_edges(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
             let bounds = Bounds::new(point(px(30.25), px(40.25)), size(px(0.125), px(0.125)));
-            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
                 let snapped = window.snapped_content_mask().bounds;
                 let scale = window.scale_factor();
                 assert_eq!(snapped, window.cover_bounds(bounds));
@@ -11060,6 +11693,601 @@ mod tests {
                 assert_eq!(snapped.bottom().0, (40.375 * scale).ceil());
             });
         });
+    }
+
+    #[test]
+    fn test_content_mask_intersect_corner_radii() {
+        let outer = ContentMask::new(Bounds::new(point(px(0.), px(0.)), size(px(200.), px(200.))));
+        let inner = ContentMask::rounded(
+            Bounds::new(point(px(20.), px(20.)), size(px(100.), px(80.))),
+            Corners {
+                top_left: px(10.),
+                top_right: px(12.),
+                bottom_right: px(14.),
+                bottom_left: px(16.),
+            },
+        );
+        assert_eq!(outer.intersect(&inner), inner);
+        assert_eq!(inner.intersect(&outer), inner);
+
+        // Clipping the left and bottom edges drops corners on those edges and clamps survivors.
+        let clipped_by =
+            ContentMask::new(Bounds::new(point(px(40.), px(0.)), size(px(200.), px(50.))));
+        let clipped = inner.intersect(&clipped_by);
+        assert_eq!(
+            clipped.bounds,
+            Bounds::new(point(px(40.), px(20.)), size(px(80.), px(30.)))
+        );
+        assert_eq!(
+            clipped.corner_radii,
+            Corners {
+                top_left: px(0.),
+                top_right: px(12.),
+                bottom_right: px(0.),
+                bottom_left: px(0.),
+            }
+        );
+        assert_eq!(clipped_by.intersect(&inner), clipped);
+
+        // Surviving radii clamp to half the intersected shortest side.
+        let narrow = ContentMask::new(Bounds::new(
+            point(px(40.), px(20.)),
+            size(px(100.), px(10.)),
+        ));
+        let narrow_clipped = inner.intersect(&narrow);
+        assert_eq!(narrow_clipped.corner_radii.top_right, px(5.));
+        assert_eq!(narrow_clipped.corner_radii.top_left, px(0.));
+
+        // Overlapping rounded masks sharing a corner keep the tighter (larger) radius.
+        let shared_bounds = Bounds::new(point(px(10.), px(10.)), size(px(100.), px(100.)));
+        let small = ContentMask::rounded(shared_bounds, Corners::all(px(8.)));
+        let large = ContentMask::rounded(
+            shared_bounds,
+            Corners {
+                top_left: px(20.),
+                top_right: px(4.),
+                bottom_right: px(0.),
+                bottom_left: px(16.),
+            },
+        );
+        let expected_shared = ContentMask::rounded(
+            shared_bounds,
+            Corners {
+                top_left: px(20.),
+                top_right: px(8.),
+                bottom_right: px(8.),
+                bottom_left: px(16.),
+            },
+        );
+        assert_eq!(small.intersect(&large), expected_shared);
+        assert_eq!(large.intersect(&small), expected_shared);
+
+        // Disjoint masks collapse to empty bounds and zero corner radii.
+        let disjoint = ContentMask::rounded(
+            Bounds::new(point(px(300.), px(300.)), size(px(50.), px(50.))),
+            Corners::all(px(10.)),
+        );
+        let empty = inner.intersect(&disjoint);
+        assert!(empty.bounds.is_empty());
+        assert_eq!(empty.corner_radii, Corners::default());
+
+        // Fractional edges that might differ by 1 ULP under subtract-then-add still match.
+        let fractional_rounded = ContentMask::rounded(
+            Bounds::new(point(px(0.0), px(0.0)), size(px(100.3), px(100.3))),
+            Corners::all(px(12.)),
+        );
+        let fractional_clip = ContentMask::new(Bounds::new(
+            point(px(10.1), px(0.0)),
+            size(px(200.0), px(200.0)),
+        ));
+        let fractional_result = fractional_rounded.intersect(&fractional_clip);
+        assert_eq!(fractional_result.corner_radii.top_left, px(0.));
+        assert_eq!(fractional_result.corner_radii.bottom_left, px(0.));
+        assert_eq!(fractional_result.corner_radii.top_right, px(12.));
+        assert_eq!(fractional_result.corner_radii.bottom_right, px(12.));
+    }
+
+    #[test]
+    fn test_content_mask_contains() {
+        let mask = ContentMask::rounded(
+            Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.))),
+            Corners {
+                top_left: px(20.),
+                top_right: px(0.),
+                bottom_right: px(16.),
+                bottom_left: px(10.),
+            },
+        );
+
+        // Interior and unrounded corner.
+        assert!(mask.contains(point(px(60.), px(60.))));
+        assert!(mask.contains(point(px(109.), px(20.))));
+
+        // Outside rectangular bounds.
+        assert!(!mask.contains(point(px(9.), px(60.))));
+        assert!(!mask.contains(point(px(110.), px(60.))));
+        assert!(!mask.contains(point(px(60.), px(19.))));
+        assert!(!mask.contains(point(px(60.), px(100.))));
+
+        // Top-left corner (center at (30, 40), radius 20):
+        // (11, 21) -> delta (-19, -19), dist^2 = 722 > 400 (outside).
+        // (16, 26) -> delta (-14, -14), dist^2 = 392 <= 400 (inside).
+        assert!(!mask.contains(point(px(10.), px(20.))));
+        assert!(!mask.contains(point(px(11.), px(21.))));
+        assert!(mask.contains(point(px(16.), px(26.))));
+        assert!(mask.contains(point(px(30.), px(20.))));
+
+        // Bottom-right corner (center at (94, 84), radius 16):
+        // (109, 99) -> delta (15, 15), dist^2 = 450 > 256 (outside).
+        // (105, 95) -> delta (11, 11), dist^2 = 242 <= 256 (inside).
+        assert!(!mask.contains(point(px(109.), px(99.))));
+        assert!(mask.contains(point(px(105.), px(95.))));
+
+        // Bottom-left corner (center at (20, 90), radius 10):
+        // (11, 99) -> delta (-9, 9), dist^2 = 162 > 100 (outside).
+        // (13, 97) -> delta (-7, 7), dist^2 = 98 <= 100 (inside).
+        assert!(!mask.contains(point(px(11.), px(99.))));
+        assert!(mask.contains(point(px(13.), px(97.))));
+
+        // Top-right corner (center at (98, 32), radius 12):
+        // (109, 21) -> delta (11, -11), dist^2 = 242 > 144 (outside).
+        // (106, 24) -> delta (8, -8), dist^2 = 128 <= 144 (inside).
+        let top_right_mask = ContentMask::rounded(
+            Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.))),
+            Corners {
+                top_right: px(12.),
+                ..Corners::default()
+            },
+        );
+        assert!(!top_right_mask.contains(point(px(109.), px(20.))));
+        assert!(!top_right_mask.contains(point(px(109.), px(21.))));
+        assert!(top_right_mask.contains(point(px(106.), px(24.))));
+        assert!(top_right_mask.contains(point(px(98.), px(20.))));
+
+        // Oversized radii clamp to half the shortest side (40):
+        // top-left center (50, 60), top-right center (70, 60), radius 40 (r^2 = 1600).
+        let oversized = ContentMask::rounded(
+            Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.))),
+            Corners::all(px(9999.)),
+        );
+        assert!(!oversized.contains(point(px(15.), px(25.))));
+        assert!(oversized.contains(point(px(22.), px(32.))));
+        assert!(!oversized.contains(point(px(105.), px(25.))));
+        assert!(oversized.contains(point(px(98.), px(32.))));
+        assert!(oversized.contains(point(px(60.), px(60.))));
+
+        // Negative radii behave as unrounded corners.
+        let negative = ContentMask::rounded(
+            Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.))),
+            Corners::all(px(-5.)),
+        );
+        assert!(negative.contains(point(px(10.), px(20.))));
+        assert!(negative.contains(point(px(109.), px(20.))));
+        assert!(negative.contains(point(px(10.), px(99.))));
+        assert!(negative.contains(point(px(109.), px(99.))));
+        assert!(!negative.contains(point(px(9.), px(20.))));
+
+        // Empty mask contains nothing.
+        let empty = ContentMask::rounded(
+            Bounds::new(point(px(10.), px(20.)), size(px(0.), px(80.))),
+            Corners::all(px(10.)),
+        );
+        assert!(!empty.contains(point(px(10.), px(20.))));
+    }
+
+    #[test]
+    fn test_content_mask_scale_clamps_radii() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.)));
+
+        let oversized = ContentMask::rounded(bounds, Corners::all(px(9999.))).scale(2.0);
+        assert_eq!(
+            oversized.bounds,
+            Bounds::new(
+                point(ScaledPixels(20.), ScaledPixels(40.)),
+                size(ScaledPixels(200.), ScaledPixels(160.)),
+            )
+        );
+        assert_eq!(oversized.corner_radii, Corners::all(ScaledPixels(80.)));
+
+        let mixed = ContentMask::rounded(
+            bounds,
+            Corners {
+                top_left: px(-5.),
+                top_right: px(10.),
+                bottom_right: px(9999.),
+                bottom_left: px(0.),
+            },
+        )
+        .scale(1.5);
+        assert_eq!(
+            mixed.corner_radii,
+            Corners {
+                top_left: ScaledPixels(0.),
+                top_right: ScaledPixels(15.),
+                bottom_right: ScaledPixels(60.),
+                bottom_left: ScaledPixels(0.),
+            }
+        );
+
+        let empty = ContentMask::rounded(
+            Bounds::new(point(px(10.), px(20.)), size(px(0.), px(80.))),
+            Corners::all(px(20.)),
+        )
+        .scale(2.0);
+        assert_eq!(empty.corner_radii, Corners::default());
+
+        let zero_scale = ContentMask::rounded(bounds, Corners::all(px(20.))).scale(0.0);
+        assert_eq!(zero_scale.corner_radii, Corners::default());
+    }
+
+    #[test]
+    fn test_style_overflow_mask_corner_radii() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.)));
+        let rem_size = px(16.);
+
+        let mut style = crate::Style::default();
+        style.corner_radii = Corners {
+            top_left: crate::AbsoluteLength::Pixels(px(20.)),
+            top_right: crate::AbsoluteLength::Pixels(px(20.)),
+            bottom_right: crate::AbsoluteLength::Pixels(px(20.)),
+            bottom_left: crate::AbsoluteLength::Pixels(px(20.)),
+        };
+        assert_eq!(style.overflow_mask(bounds, rem_size), None);
+
+        style.overflow = Point {
+            x: crate::Overflow::Hidden,
+            y: crate::Overflow::Hidden,
+        };
+        assert_eq!(
+            style.overflow_mask(bounds, rem_size),
+            Some(ContentMask::rounded(bounds, Corners::all(px(20.))))
+        );
+
+        // Visible border insets bounds and subtracts border width from corner radii.
+        style.border_color = Some(crate::red());
+        style.border_widths = crate::Edges::all(crate::AbsoluteLength::Pixels(px(4.)));
+        assert_eq!(
+            style.overflow_mask(bounds, rem_size),
+            Some(ContentMask::rounded(
+                Bounds::new(point(px(14.), px(24.)), size(px(92.), px(72.))),
+                Corners::all(px(16.)),
+            ))
+        );
+
+        // Asymmetric borders subtract the thicker adjacent border width at each corner.
+        style.border_widths = crate::Edges {
+            top: crate::AbsoluteLength::Pixels(px(2.)),
+            right: crate::AbsoluteLength::Pixels(px(6.)),
+            bottom: crate::AbsoluteLength::Pixels(px(10.)),
+            left: crate::AbsoluteLength::Pixels(px(8.)),
+        };
+        assert_eq!(
+            style.overflow_mask(bounds, rem_size),
+            Some(ContentMask::rounded(
+                Bounds::new(point(px(18.), px(22.)), size(px(86.), px(68.))),
+                Corners {
+                    top_left: px(12.),
+                    top_right: px(14.),
+                    bottom_right: px(10.),
+                    bottom_left: px(10.),
+                },
+            ))
+        );
+
+        // Border thicker than the outer radius produces sharp inner corners (0, not negative).
+        style.border_widths = crate::Edges::all(crate::AbsoluteLength::Pixels(px(25.)));
+        assert_eq!(
+            style.overflow_mask(bounds, rem_size),
+            Some(ContentMask::new(Bounds::new(
+                point(px(35.), px(45.)),
+                size(px(50.), px(30.)),
+            )))
+        );
+
+        // Transparent border does not inset bounds or corner radii.
+        style.border_color = Some(crate::transparent_black());
+        assert_eq!(
+            style.overflow_mask(bounds, rem_size),
+            Some(ContentMask::rounded(bounds, Corners::all(px(20.))))
+        );
+
+        // Border collapsing bounds to empty yields zero corner radii.
+        style.border_color = Some(crate::red());
+        style.border_widths = crate::Edges::all(crate::AbsoluteLength::Pixels(px(60.)));
+        let collapsed = style
+            .overflow_mask(bounds, rem_size)
+            .expect("hidden overflow produces a mask");
+        assert!(collapsed.bounds.is_empty());
+        assert_eq!(collapsed.corner_radii, Corners::default());
+    }
+
+    #[gpui::test]
+    fn test_rounded_content_mask_clips_hitboxes(cx: &mut TestAppContext) {
+        struct RoundedClipView(Rc<Cell<usize>>);
+
+        impl Render for RoundedClipView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div()
+                    .size(px(100.))
+                    .rounded(px(20.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .size_full()
+                            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                clicks.set(clicks.get() + 1)
+                            }),
+                    )
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            |_, _| RoundedClipView(clicks)
+        });
+        cx.run_until_parked();
+
+        // Points inside the 100x100 box but outside the 20px rounded corners do not hit.
+        cx.simulate_click(point(px(2.), px(2.)), crate::Modifiers::none());
+        cx.simulate_click(point(px(98.), px(2.)), crate::Modifiers::none());
+        cx.simulate_click(point(px(2.), px(98.)), crate::Modifiers::none());
+        cx.simulate_click(point(px(98.), px(98.)), crate::Modifiers::none());
+        assert_eq!(clicks.get(), 0);
+
+        // Points inside the rounded corner arc and interior do hit.
+        cx.simulate_click(point(px(10.), px(10.)), crate::Modifiers::none());
+        cx.simulate_click(point(px(50.), px(50.)), crate::Modifiers::none());
+        assert_eq!(clicks.get(), 2);
+    }
+
+    #[gpui::test]
+    fn test_snapped_content_mask_preserves_rounded_corners(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            let bounds = Bounds::new(point(px(10.), px(10.)), size(px(40.), px(40.)));
+            let mask = ContentMask::rounded(bounds, Corners::all(px(12.)));
+            window.with_content_mask(Some(mask), |window| {
+                let snapped = window.snapped_content_mask();
+                assert_eq!(snapped.bounds, window.cover_bounds(bounds));
+                assert_eq!(
+                    snapped.corner_radii,
+                    Corners::all(ScaledPixels(12. * scale))
+                );
+            });
+
+            let empty = ContentMask::rounded(
+                Bounds::new(point(px(10.), px(10.)), size(px(0.), px(40.))),
+                Corners::all(px(12.)),
+            );
+            window.with_content_mask(Some(empty), |window| {
+                let snapped = window.snapped_content_mask();
+                assert!(snapped.bounds.is_empty());
+                assert_eq!(snapped.corner_radii, Corners::default());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_paint_quad_under_rounded_content_mask_does_not_split(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(10.), px(10.)), size(px(80.), px(80.)));
+            let mask = ContentMask::rounded(bounds, Corners::all(px(16.)));
+            window.with_content_mask(Some(mask), |window| {
+                let expected_mask = window.snapped_content_mask();
+                window.next_frame.scene.clear();
+                window.paint_quad(crate::quad(
+                    bounds,
+                    Corners::default(),
+                    crate::blue(),
+                    crate::Edges::all(px(2.)),
+                    crate::red(),
+                    crate::BorderStyle::Solid,
+                ));
+                assert_eq!(window.next_frame.scene.quads.len(), 1);
+                assert_eq!(window.next_frame.scene.quads[0].content_mask, expected_mask);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_underline_exclusions_preserve_rounded_content_mask(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            let mask = ContentMask::rounded(
+                Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.))),
+                Corners::all(px(16.)),
+            );
+            let origin = point(px(4.), px(4.));
+            let width = px(92.);
+            let exclusion = ScaledPixels(40. * scale)..ScaledPixels(52. * scale);
+
+            window.with_content_mask(Some(mask), |window| {
+                let expected_mask = window.snapped_content_mask();
+
+                let straight_style = UnderlineStyle {
+                    thickness: px(4.),
+                    color: Some(crate::red()),
+                    wavy: false,
+                };
+                let straight = paint_test_underlines(window, |window| {
+                    window.paint_underline_with_exclusions(
+                        origin,
+                        width,
+                        &straight_style,
+                        std::slice::from_ref(&exclusion),
+                    );
+                });
+                assert_eq!(straight.len(), 2);
+                assert_eq!(straight[0].content_mask, expected_mask);
+                assert_eq!(straight[1].content_mask, expected_mask);
+                assert_eq!(
+                    straight[0].bounds,
+                    Bounds::from_corners(
+                        point(ScaledPixels(4. * scale), ScaledPixels(4. * scale)),
+                        point(ScaledPixels(40. * scale), ScaledPixels(8. * scale)),
+                    )
+                );
+                assert_eq!(
+                    straight[1].bounds,
+                    Bounds::from_corners(
+                        point(ScaledPixels(52. * scale), ScaledPixels(4. * scale)),
+                        point(ScaledPixels(96. * scale), ScaledPixels(8. * scale)),
+                    )
+                );
+
+                let wavy_style = UnderlineStyle {
+                    thickness: px(4.),
+                    color: Some(crate::red()),
+                    wavy: true,
+                };
+                let original_wavy = paint_test_underlines(window, |window| {
+                    window.paint_underline(origin, width, &wavy_style);
+                })[0];
+                let wavy = paint_test_underlines(window, |window| {
+                    window.paint_underline_with_exclusions(
+                        origin,
+                        width,
+                        &wavy_style,
+                        std::slice::from_ref(&exclusion),
+                    );
+                });
+                assert_eq!(wavy.len(), 2);
+                assert_same_underline_geometry(&wavy[0], &original_wavy);
+                assert_same_underline_geometry(&wavy[1], &original_wavy);
+                assert_eq!(
+                    wavy[0].content_mask,
+                    ContentMask::rounded(
+                        Bounds::from_corners(
+                            point(ScaledPixels(0.), ScaledPixels(0.)),
+                            point(ScaledPixels(40. * scale), ScaledPixels(100. * scale)),
+                        ),
+                        Corners {
+                            top_left: ScaledPixels(16. * scale),
+                            top_right: ScaledPixels(0.),
+                            bottom_right: ScaledPixels(0.),
+                            bottom_left: ScaledPixels(16. * scale),
+                        },
+                    )
+                );
+                assert_eq!(
+                    wavy[1].content_mask,
+                    ContentMask::rounded(
+                        Bounds::from_corners(
+                            point(ScaledPixels(52. * scale), ScaledPixels(0.)),
+                            point(ScaledPixels(100. * scale), ScaledPixels(100. * scale)),
+                        ),
+                        Corners {
+                            top_left: ScaledPixels(0.),
+                            top_right: ScaledPixels(16. * scale),
+                            bottom_right: ScaledPixels(16. * scale),
+                            bottom_left: ScaledPixels(0.),
+                        },
+                    )
+                );
+                let expected_columns = ((4. * scale) as i32..(40. * scale) as i32)
+                    .chain((52. * scale) as i32..(96. * scale) as i32)
+                    .collect::<Vec<_>>();
+                assert_eq!(underline_device_columns(wavy), expected_columns);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_cached_view_repaints_when_content_mask_corner_radii_change(cx: &mut TestAppContext) {
+        struct Child {
+            renders: usize,
+        }
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full().bg(crate::rgb(0xff0000))
+            }
+        }
+
+        struct Root {
+            radius: Pixels,
+            child: crate::Entity<Child>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(100.))
+                    .overflow_hidden()
+                    .rounded(self.radius)
+                    .child(
+                        self.child
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size(px(100.))),
+                    )
+            }
+        }
+
+        fn update_and_draw(
+            window: crate::WindowHandle<Root>,
+            child: &crate::Entity<Child>,
+            cx: &mut TestAppContext,
+            update: impl FnOnce(&mut Root),
+        ) -> (ContentMask<ScaledPixels>, f32, usize) {
+            window
+                .update(cx, |root, _, cx| {
+                    update(root);
+                    cx.notify();
+                })
+                .expect("update root");
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let quads = &window.rendered_frame.scene.quads;
+                assert_eq!(quads.len(), 1);
+                (
+                    quads[0].content_mask,
+                    window.scale_factor(),
+                    child.read(cx).renders,
+                )
+            })
+            .expect("draw window")
+        }
+
+        let child = cx.new(|_| Child { renders: 0 });
+        let window = cx.add_window(|_, _| Root {
+            radius: px(0.),
+            child: child.clone(),
+        });
+
+        let (initial_mask, scale, renders) = update_and_draw(window, &child, cx, |_| {});
+        assert_eq!(renders, 1);
+        assert_eq!(initial_mask.corner_radii, Corners::default());
+
+        // Redrawing with identical bounds and corner_radii reuses the cached view.
+        let (reused_mask, _, renders) = update_and_draw(window, &child, cx, |_| {});
+        assert_eq!(renders, 1);
+        assert_eq!(reused_mask, initial_mask);
+
+        // Changing corner_radii while keeping bounds identical invalidates the cached view.
+        let (rounded_mask, _, renders) =
+            update_and_draw(window, &child, cx, |root| root.radius = px(16.));
+        assert_eq!(renders, 2);
+        assert_eq!(rounded_mask.bounds, initial_mask.bounds);
+        assert_eq!(
+            rounded_mask.corner_radii,
+            Corners::all(ScaledPixels(16. * scale))
+        );
+
+        let (reused_rounded_mask, _, renders) = update_and_draw(window, &child, cx, |_| {});
+        assert_eq!(renders, 2);
+        assert_eq!(reused_rounded_mask, rounded_mask);
+
+        let (updated_mask, _, renders) =
+            update_and_draw(window, &child, cx, |root| root.radius = px(8.));
+        assert_eq!(renders, 3);
+        assert_eq!(updated_mask.bounds, initial_mask.bounds);
+        assert_eq!(
+            updated_mask.corner_radii,
+            Corners::all(ScaledPixels(8. * scale))
+        );
     }
 
     #[gpui::test]
@@ -11139,12 +12367,12 @@ mod tests {
             canvas(
                 |_, _, _| {},
                 move |_, _, window, _| {
-                    window.content_mask_stack.push(ContentMask {
-                        bounds: Bounds::from_corners(
+                    window
+                        .content_mask_stack
+                        .push(ContentMask::new(Bounds::from_corners(
                             point(px(-1000.), px(-1000.)),
                             point(px(1000.), px(1000.)),
-                        ),
-                    });
+                        )));
                     paint(window);
                     window.content_mask_stack.pop();
                 },
@@ -11241,6 +12469,66 @@ mod tests {
                     this.action_count += 1;
                 }))
         }
+    }
+
+    #[gpui::test]
+    fn test_action_availability_includes_global_listeners(cx: &mut TestAppContext) {
+        actions!(window_test, [GlobalListenerAction]);
+
+        let window = cx.add_window(|_, cx| StandaloneModifierView {
+            focus_handle: cx.focus_handle(),
+            action_count: 0,
+        });
+        window
+            .update(cx, |view, window, cx| window.focus(&view.focus_handle, cx))
+            .expect("window exists");
+        cx.run_until_parked();
+
+        let assert_available = |expected: bool, cx: &mut TestAppContext| {
+            window
+                .update(cx, |view, window, cx| {
+                    assert_eq!(
+                        window.is_action_available(&GlobalListenerAction, cx),
+                        expected
+                    );
+                    assert_eq!(
+                        window.is_action_available_in(
+                            &GlobalListenerAction,
+                            &view.focus_handle,
+                            cx
+                        ),
+                        expected
+                    );
+                })
+                .expect("window exists");
+        };
+        assert_available(false, cx);
+
+        let handled = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let handled = handled.clone();
+            cx.on_action(move |_: &GlobalListenerAction, _| handled.set(handled.get() + 1));
+        });
+        assert_available(true, cx);
+
+        let unrendered_handle = cx.update(|cx| cx.focus_handle());
+        window
+            .update(cx, |_, window, cx| {
+                assert!(!window.is_action_available_in(
+                    &GlobalListenerAction,
+                    &unrendered_handle,
+                    cx
+                ));
+            })
+            .expect("window exists");
+
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(GlobalListenerAction), cx)
+            })
+            .expect("window exists");
+        cx.run_until_parked();
+        assert_eq!(handled.get(), 1);
     }
 
     #[gpui::test]
@@ -11937,6 +13225,411 @@ mod tests {
             cursor_observer.test_platform().cursor_style(),
             CursorStyle::IBeam
         );
+    }
+
+    #[gpui::test]
+    fn test_large_animated_image_evicts_inactive_frames(cx: &mut TestAppContext) {
+        let animation = make_test_render_image(3, 16, 16);
+        let animation_id = animation.id;
+        let active_frame = Rc::new(Cell::new(0usize));
+
+        let (view, cx) = cx.add_window_view(|window, _| {
+            window.set_max_inactive_image_atlas_bytes(2048);
+            AtlasTestView {
+                image: Some(animation.clone()),
+                frame_index: active_frame.clone(),
+                cached_child: None,
+            }
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
+
+        active_frame.set(1);
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
+
+        active_frame.set(2);
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 2)));
+    }
+
+    #[gpui::test]
+    fn test_small_animated_image_retains_frames_within_budget(cx: &mut TestAppContext) {
+        let animation = make_test_render_image(3, 4, 4);
+        let animation_id = animation.id;
+        let active_frame = Rc::new(Cell::new(0usize));
+
+        let (view, cx) = cx.add_window_view(|window, _| {
+            window.set_max_inactive_image_atlas_bytes(4096);
+            AtlasTestView {
+                image: Some(animation.clone()),
+                frame_index: active_frame.clone(),
+                cached_child: None,
+            }
+        });
+
+        for frame_index in 0..3 {
+            active_frame.set(frame_index);
+            view.update(cx, |_, cx| cx.notify());
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 2)));
+    }
+
+    #[gpui::test]
+    fn test_inactive_static_images_evict_lru_above_budget(cx: &mut TestAppContext) {
+        let image_a = make_test_render_image(1, 16, 16);
+        let image_b = make_test_render_image(1, 16, 16);
+        let image_c = make_test_render_image(1, 16, 16);
+        let frame_index = Rc::new(Cell::new(0usize));
+
+        let (view, cx) = cx.add_window_view(|window, _| {
+            window.set_max_inactive_image_atlas_bytes(1024);
+            AtlasTestView {
+                image: Some(image_a.clone()),
+                frame_index: frame_index.clone(),
+                cached_child: None,
+            }
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
+
+        view.update(cx, |view, cx| {
+            view.image = Some(image_b.clone());
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_b.id, 0)));
+
+        view.update(cx, |view, cx| {
+            view.image = Some(image_c.clone());
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_b.id, 0)));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_c.id, 0)));
+    }
+
+    #[gpui::test]
+    fn test_dropping_last_render_image_arc_reaps_atlas_entry(cx: &mut TestAppContext) {
+        let image = make_test_render_image(1, 8, 8);
+        let image_id = image.id;
+        let frame_index = Rc::new(Cell::new(0usize));
+
+        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+            image: Some(image.clone()),
+            frame_index: frame_index.clone(),
+            cached_child: None,
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+
+        view.update(cx, |view, cx| {
+            view.image = None;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+
+        drop(image);
+        cx.update(|_, _| {});
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+    }
+
+    #[gpui::test]
+    fn test_app_drop_image_with_none_reaches_current_window_and_respects_cached_paint(
+        cx: &mut TestAppContext,
+    ) {
+        let image = make_test_render_image(1, 8, 8);
+        let image_id = image.id;
+        let frame_index = Rc::new(Cell::new(0usize));
+        let child_render_count = Rc::new(Cell::new(0usize));
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let cached_child = cx.new(|_| CachedImageChild {
+                image: Some(image.clone()),
+                render_count: child_render_count.clone(),
+            });
+            AtlasTestView {
+                image: None,
+                frame_index: frame_index.clone(),
+                cached_child: Some(cached_child),
+            }
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(child_render_count.get(), 1);
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+
+        cx.update(|_, cx| cx.drop_image(image.clone(), None));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(child_render_count.get(), 1);
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+
+        view.update(cx, |view, cx| {
+            view.cached_child = None;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+        drop(image);
+    }
+
+    #[gpui::test]
+    fn test_scale_factor_change_evicts_stale_glyphs_and_svgs(cx: &mut TestAppContext) {
+        let image = make_test_render_image(1, 8, 8);
+        let image_id = image.id;
+        let frame_index = Rc::new(Cell::new(0usize));
+
+        let (_view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+            image: Some(image.clone()),
+            frame_index: frame_index.clone(),
+            cached_child: None,
+        });
+
+        let initial_scale = cx.update(|window, _| window.scale_factor());
+        let stale_glyph = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(1),
+            font_size: px(14.),
+            subpixel_variant: Point::default(),
+            scale_factor: initial_scale,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let stale_svg = AtlasKey::Svg(RenderSvgParams {
+            path: SharedString::from("icons/test.svg"),
+            size: size(DevicePixels(32), DevicePixels(32)),
+        });
+
+        cx.update(|window, cx| {
+            window
+                .sprite_atlas
+                .get_or_insert_with(stale_glyph.clone(), &mut || {
+                    Ok(Some((
+                        size(DevicePixels(8), DevicePixels(8)),
+                        Cow::Owned(vec![255; 64]),
+                    )))
+                })
+                .unwrap();
+            window
+                .sprite_atlas
+                .get_or_insert_with(stale_svg.clone(), &mut || {
+                    Ok(Some((
+                        size(DevicePixels(32), DevicePixels(32)),
+                        Cow::Owned(vec![255; 32 * 32]),
+                    )))
+                })
+                .unwrap();
+            window.draw(cx).clear(cx);
+        });
+
+        assert!(cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
+        assert!(cx.update(|window, _| window.has_atlas_key(&stale_svg)));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+
+        cx.update(|window, cx| {
+            window.set_scale_factor(initial_scale + 1.0);
+            window.draw(cx).clear(cx);
+        });
+
+        assert!(!cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
+        assert!(!cx.update(|window, _| window.has_atlas_key(&stale_svg)));
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+    }
+
+    #[test]
+    fn test_inactive_budget_accounts_for_retained_texture_bytes() {
+        const TEXTURE_BYTES: usize = 4 * 1024 * 1024;
+        let atlas = FixedTextureBytesAtlas::new(TEXTURE_BYTES);
+        let mut cache = super::WindowImageAtlasCache::new(TEXTURE_BYTES);
+
+        let image_a = make_test_render_image(1, 8, 8);
+        let image_b = make_test_render_image(1, 8, 8);
+        let params_a = crate::RenderImageParams {
+            image_id: image_a.id,
+            frame_index: 0,
+        };
+        let params_b = crate::RenderImageParams {
+            image_id: image_b.id,
+            frame_index: 0,
+        };
+
+        let tile_a = atlas
+            .insert_image_on_texture(params_a, 0)
+            .expect("tile a inserted");
+        cache.record_painted(&image_a, 0, tile_a.texture_id, 8 * 8 * 4);
+        cache.finish_frame(&atlas, &[params_a]);
+
+        let tile_b = atlas
+            .insert_image_on_texture(params_b, 1)
+            .expect("tile b inserted");
+        cache.record_painted(&image_b, 0, tile_b.texture_id, 8 * 8 * 4);
+        cache.finish_frame(&atlas, &[params_b]);
+
+        assert!(atlas.contains(&AtlasKey::from(params_a)));
+        assert!(atlas.contains(&AtlasKey::from(params_b)));
+
+        cache.finish_frame(&atlas, &[]);
+
+        assert!(!atlas.contains(&AtlasKey::from(params_a)));
+        assert!(atlas.contains(&AtlasKey::from(params_b)));
+    }
+
+    struct FixedTextureBytesAtlas {
+        texture_bytes: usize,
+        keys: parking_lot::Mutex<super::FxHashMap<AtlasKey, crate::AtlasTile>>,
+    }
+
+    impl FixedTextureBytesAtlas {
+        fn new(texture_bytes: usize) -> Self {
+            Self {
+                texture_bytes,
+                keys: parking_lot::Mutex::new(super::FxHashMap::default()),
+            }
+        }
+
+        fn insert_image_on_texture(
+            &self,
+            params: crate::RenderImageParams,
+            texture_index: u32,
+        ) -> Option<crate::AtlasTile> {
+            let tile = crate::AtlasTile {
+                texture_id: crate::AtlasTextureId {
+                    index: texture_index,
+                    kind: crate::AtlasTextureKind::Polychrome,
+                },
+                tile_id: crate::TileId(texture_index + 1),
+                padding: 0,
+                bounds: Bounds {
+                    origin: Point::default(),
+                    size: size(DevicePixels(8), DevicePixels(8)),
+                },
+            };
+            self.keys.lock().insert(AtlasKey::from(params), tile);
+            Some(tile)
+        }
+    }
+
+    impl crate::PlatformAtlas for FixedTextureBytesAtlas {
+        fn get_or_insert_with<'a>(
+            &self,
+            key: AtlasKey,
+            _build: &mut dyn FnMut() -> anyhow::Result<
+                Option<(crate::Size<DevicePixels>, Cow<'a, [u8]>)>,
+            >,
+        ) -> anyhow::Result<Option<crate::AtlasTile>> {
+            Ok(self.keys.lock().get(&key).copied())
+        }
+
+        fn remove(&self, key: &AtlasKey) {
+            self.keys.lock().remove(key);
+        }
+
+        fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+            self.keys.lock().retain(|key, _| !predicate(key));
+        }
+
+        fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {
+            let has_tile = self
+                .keys
+                .lock()
+                .values()
+                .any(|tile| tile.texture_id == texture_id);
+            if has_tile { self.texture_bytes } else { 0 }
+        }
+
+        fn contains(&self, key: &AtlasKey) -> bool {
+            self.keys.lock().contains_key(key)
+        }
+    }
+
+    struct AtlasTestView {
+        image: Option<Arc<RenderImage>>,
+        frame_index: Rc<Cell<usize>>,
+        cached_child: Option<Entity<CachedImageChild>>,
+    }
+
+    impl Render for AtlasTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let image = self.image.clone();
+            let frame_index = self.frame_index.get();
+            div()
+                .size(px(64.))
+                .when_some(image, |element, image| {
+                    element.child(
+                        crate::canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                window
+                                    .paint_image(
+                                        bounds,
+                                        bounds,
+                                        Corners::default(),
+                                        image,
+                                        frame_index,
+                                        false,
+                                    )
+                                    .unwrap();
+                            },
+                        )
+                        .size(px(64.)),
+                    )
+                })
+                .when_some(self.cached_child.clone(), |element, child| {
+                    element.child(child.cached(crate::StyleRefinement::default().size(px(32.))))
+                })
+        }
+    }
+
+    struct CachedImageChild {
+        image: Option<Arc<RenderImage>>,
+        render_count: Rc<Cell<usize>>,
+    }
+
+    impl Render for CachedImageChild {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.render_count.set(self.render_count.get() + 1);
+            let image = self.image.clone();
+            div().size(px(32.)).when_some(image, |element, image| {
+                element.child(
+                    crate::canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            window
+                                .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                                .unwrap();
+                        },
+                    )
+                    .size(px(32.)),
+                )
+            })
+        }
+    }
+
+    fn make_test_render_image(frame_count: usize, width: u32, height: u32) -> Arc<RenderImage> {
+        let frames = (0..frame_count)
+            .map(|_| image::Frame::new(image::RgbaImage::new(width, height)))
+            .collect::<SmallVec<[image::Frame; 1]>>();
+        Arc::new(RenderImage::new(frames))
     }
 }
 

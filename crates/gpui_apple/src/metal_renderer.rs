@@ -16,6 +16,8 @@ use objc2_core_video::{
     CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
 use objc2_foundation::{NSRange, NSString};
+#[cfg(any(test, feature = "bench-support"))]
+use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::{
@@ -32,6 +34,8 @@ use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
+#[cfg(feature = "bench-support")]
+use std::collections::VecDeque;
 use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
 
 #[cfg(not(feature = "runtime_shaders"))]
@@ -283,7 +287,7 @@ impl MetalRenderer {
             "path_tile_vertex",
             "path_tile_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
         let shadows_pipeline_state = build_pipeline_state(
             &device,
@@ -292,7 +296,7 @@ impl MetalRenderer {
             "shadow_vertex",
             "shadow_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
         let quads_pipeline_state = build_pipeline_state(
             &device,
@@ -301,7 +305,7 @@ impl MetalRenderer {
             "quad_vertex",
             "quad_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
         let opaque_quads_pipeline_state = build_pipeline_state(
             &device,
@@ -310,7 +314,7 @@ impl MetalRenderer {
             "opaque_quad_vertex",
             "opaque_quad_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            false,
+            PipelineBlendMode::Disabled,
         )?;
         let underlines_pipeline_state = build_pipeline_state(
             &device,
@@ -319,7 +323,7 @@ impl MetalRenderer {
             "underline_vertex",
             "underline_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
         let monochrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -328,7 +332,7 @@ impl MetalRenderer {
             "monochrome_sprite_vertex",
             "monochrome_sprite_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
         let polychrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -337,7 +341,7 @@ impl MetalRenderer {
             "polychrome_sprite_vertex",
             "polychrome_sprite_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
         let surfaces_pipeline_state = build_pipeline_state(
             &device,
@@ -346,9 +350,10 @@ impl MetalRenderer {
             "surface_vertex",
             "surface_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            PipelineBlendMode::Alpha,
         )?;
-        // Blending is off so that the transparent output replaces what was drawn beneath it.
+        // Erase destination RGB and alpha by `(1 - mask_alpha)` so rounded mask edges anti-alias
+        // smoothly over the underlying native view.
         let native_views_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -356,7 +361,7 @@ impl MetalRenderer {
             "native_view_vertex",
             "native_view_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            false,
+            PipelineBlendMode::Erase,
         )?;
 
         let depth_write_state = build_depth_stencil_state(&device, true)?;
@@ -537,10 +542,14 @@ impl MetalRenderer {
         )?;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
-        let frame_resources = Cell::new(Some((writer.finish(), surface_textures)));
+        let atlas_frame = self.sprite_atlas.begin_frame();
+        let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
         let block = RcBlock::new(
             move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                if let Some((instance_buffer, _surface_textures)) = frame_resources.take() {
+                if let Some((instance_buffer, _surface_textures, atlas_frame)) =
+                    frame_resources.take()
+                {
+                    drop(atlas_frame);
                     instance_buffer_pool.lock().release(instance_buffer);
                 }
             },
@@ -651,7 +660,11 @@ impl MetalRenderer {
     /// headless benchmark rendering, where the produced pixels are never
     /// inspected.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
-    pub fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
+    pub fn render_scene(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             anyhow::bail!("Invalid size for render_scene: {:?}", size);
         }
@@ -687,7 +700,7 @@ impl MetalRenderer {
             // Commit without waiting, mirroring presentation to a real window where
             // the CPU doesn't block on the GPU.
             command_buffer.commit();
-            Ok(())
+            Ok(command_buffer)
         })
     }
 
@@ -902,6 +915,11 @@ impl MetalRenderer {
         // Metal retains the buffer, and writer.finish publishes its writes.
         unsafe {
             command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.native_views.buffer),
+                instance_bindings.native_views.offset,
+                SurfaceInputIndex::Surfaces as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
                 Some(&instance_bindings.native_views.buffer),
                 instance_bindings.native_views.offset,
                 SurfaceInputIndex::Surfaces as usize,
@@ -1190,6 +1208,11 @@ impl MetalRenderer {
                 instance_bindings.surfaces.offset,
                 SurfaceInputIndex::Surfaces as usize,
             );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.surfaces.buffer),
+                instance_bindings.surfaces.offset,
+                SurfaceInputIndex::Surfaces as usize,
+            );
         }
 
         for (index, surface) in surfaces.iter().enumerate() {
@@ -1348,6 +1371,15 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
     RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
 }
 
+#[derive(Clone, Copy)]
+enum PipelineBlendMode {
+    Disabled,
+    Alpha,
+    /// Scales destination RGB and alpha by `(1 - src.a)` so a fragment outputting
+    /// `(0, 0, 0, mask_alpha)` erases previously drawn pixels proportionally to `mask_alpha`.
+    Erase,
+}
+
 fn build_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
@@ -1355,7 +1387,7 @@ fn build_pipeline_state(
     vertex_fn_name: &str,
     fragment_fn_name: &str,
     pixel_format: MTLPixelFormat,
-    blending: bool,
+    blend_mode: PipelineBlendMode,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
     let vertex_fn = library
         .newFunctionWithName(&NSString::from_str(vertex_fn_name))
@@ -1371,13 +1403,29 @@ fn build_pipeline_state(
     // SAFETY: Index zero is within the pipeline's color attachment array.
     let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
     color_attachment.setPixelFormat(pixel_format);
-    color_attachment.setBlendingEnabled(blending);
-    color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
-    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    match blend_mode {
+        PipelineBlendMode::Disabled => {
+            color_attachment.setBlendingEnabled(false);
+        }
+        PipelineBlendMode::Alpha => {
+            color_attachment.setBlendingEnabled(true);
+            color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+            color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+            color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+            color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+            color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        }
+        PipelineBlendMode::Erase => {
+            color_attachment.setBlendingEnabled(true);
+            color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+            color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+            color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::Zero);
+            color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::Zero);
+            color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        }
+    }
     descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
 
     device
@@ -1638,6 +1686,44 @@ pub struct SurfaceBounds {
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 pub struct MetalHeadlessRenderer {
     renderer: MetalRenderer,
+    /// Frames submitted by `render_scene` whose GPU time hasn't been read yet,
+    /// in submission order.
+    #[cfg(feature = "bench-support")]
+    pending_frames: VecDeque<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    #[cfg(feature = "bench-support")]
+    gpu_frame_times: Vec<std::time::Duration>,
+}
+
+#[cfg(feature = "bench-support")]
+impl MetalHeadlessRenderer {
+    /// Reads the GPU time of each pending frame that has finished, so the
+    /// pending queue doesn't keep growing across a long measurement.
+    fn collect_completed_frames(&mut self) -> Result<()> {
+        while let Some(command_buffer) = self.pending_frames.front() {
+            match command_buffer.status() {
+                MTLCommandBufferStatus::Completed => {
+                    let start = command_buffer.GPUStartTime();
+                    let end = command_buffer.GPUEndTime();
+                    // Metal leaves GPUStartTime at 0.0 when GPU timing data is unavailable.
+                    if start > 0.0 && end >= start {
+                        self.gpu_frame_times
+                            .push(std::time::Duration::from_secs_f64(end - start));
+                    }
+                }
+                MTLCommandBufferStatus::Error => {
+                    let error = command_buffer
+                        .error()
+                        .map(|error| error.to_string())
+                        .unwrap_or_default();
+                    self.pending_frames.pop_front();
+                    anyhow::bail!("Metal command buffer failed: {error}");
+                }
+                _ => break,
+            }
+            self.pending_frames.pop_front();
+        }
+        Ok(())
+    }
 }
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -1645,7 +1731,13 @@ impl MetalHeadlessRenderer {
     pub fn new() -> Result<Self> {
         let instance_buffer_pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
         let renderer = MetalRenderer::new_headless(instance_buffer_pool)?;
-        Ok(Self { renderer })
+        Ok(Self {
+            renderer,
+            #[cfg(feature = "bench-support")]
+            pending_frames: VecDeque::new(),
+            #[cfg(feature = "bench-support")]
+            gpu_frame_times: Vec::new(),
+        })
     }
 }
 
@@ -1660,11 +1752,31 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
     }
 
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
-        self.renderer.render_scene(scene, size)
+        let command_buffer = self.renderer.render_scene(scene, size)?;
+        #[cfg(feature = "bench-support")]
+        {
+            self.pending_frames.push_back(command_buffer);
+            self.collect_completed_frames()?;
+        }
+        #[cfg(not(feature = "bench-support"))]
+        drop(command_buffer);
+        Ok(())
     }
 
     fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
         self.renderer.sprite_atlas().clone()
+    }
+
+    #[cfg(feature = "bench-support")]
+    fn take_gpu_stats(&mut self) -> Result<gpui::GpuStats> {
+        for command_buffer in &self.pending_frames {
+            command_buffer.waitUntilCompleted();
+        }
+        self.collect_completed_frames()?;
+        Ok(gpui::GpuStats {
+            frame_times: mem::take(&mut self.gpu_frame_times),
+            ..Default::default()
+        })
     }
 }
 
@@ -1678,7 +1790,35 @@ mod tests {
         CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
     };
-    use objc2_metal::MTLCommandBufferStatus;
+
+    #[cfg(feature = "bench-support")]
+    #[test]
+    fn headless_renderer_times_each_rendered_frame_on_the_gpu() -> Result<()> {
+        use gpui::PlatformHeadlessRenderer as _;
+
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(32.0), ScaledPixels(32.0)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::Quad {
+            bounds,
+            content_mask: ContentMask::new(bounds),
+            background: gpui::red().into(),
+            ..Default::default()
+        });
+        scene.finish();
+
+        let mut renderer = MetalHeadlessRenderer::new()?;
+        for _ in 0..3 {
+            renderer.render_scene(&scene, size(DevicePixels(32), DevicePixels(32)))?;
+        }
+        renderer.render_scene_to_image(&scene, size(DevicePixels(32), DevicePixels(32)))?;
+
+        assert_eq!(renderer.take_gpu_stats()?.frame_times.len(), 3);
+        assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn render_to_image_rejects_zero_sized_layer() -> Result<()> {
@@ -1738,7 +1878,7 @@ mod tests {
         scene.insert_primitive(PaintSurface {
             order: 0,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask::new(bounds),
             opacity: 1.0,
             source: gpui::SurfaceSource::Surface(image_buffer.clone()),
         });

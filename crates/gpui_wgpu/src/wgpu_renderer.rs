@@ -4,11 +4,12 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
-use collections::FxHashMap;
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, ContentMask, Corners, DevicePixels, GpuSpecs, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
+    quad_depth_scale,
 };
+use gpui_util::collections::FxHashMap;
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -98,9 +99,45 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct PodCorners {
+    top_left: f32,
+    top_right: f32,
+    bottom_right: f32,
+    bottom_left: f32,
+}
+
+impl From<Corners<ScaledPixels>> for PodCorners {
+    fn from(corners: Corners<ScaledPixels>) -> Self {
+        Self {
+            top_left: corners.top_left.0,
+            top_right: corners.top_right.0,
+            bottom_right: corners.bottom_right.0,
+            bottom_left: corners.bottom_left.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PodContentMask {
+    bounds: PodBounds,
+    corner_radii: PodCorners,
+}
+
+impl From<ContentMask<ScaledPixels>> for PodContentMask {
+    fn from(mask: ContentMask<ScaledPixels>) -> Self {
+        Self {
+            bounds: mask.bounds.into(),
+            corner_radii: mask.corner_radii.into(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct SurfaceParams {
     bounds: PodBounds,
-    content_mask: PodBounds,
+    content_mask: PodContentMask,
     /// `fs_surface`'s source kind (see `SurfaceParams` in `shaders.wgsl`).
     kind: u32,
     opacity: f32,
@@ -1174,12 +1211,18 @@ impl WgpuRenderer {
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        if let Err(error) = core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT) {
+        if let Err(error) =
+            core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
+        {
             log::error!("{error:#}");
             return false;
         }
 
         core.resources.queue.present(frame);
+        #[cfg(not(target_family = "wasm"))]
+        if core.atlas.take_dropped_textures() {
+            core.atlas.schedule_reclaim_poll();
+        }
         true
     }
 }
@@ -1348,6 +1391,7 @@ impl WgpuRendererCore {
         target_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
+        queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<wgpu::SubmissionIndex> {
         anyhow::ensure!(
             size.width.0 > 0 && size.height.0 > 0,
@@ -1375,7 +1419,7 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&gamma_params),
         );
 
-        self.record_frame(scene, target_view, size, clear_color)
+        self.record_frame(scene, target_view, size, clear_color, queries)
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
@@ -1388,6 +1432,7 @@ impl WgpuRendererCore {
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
+        mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<wgpu::SubmissionIndex> {
         let mut instance_offset = 0;
         let instance_bindings = self
@@ -1442,6 +1487,9 @@ impl WgpuRendererCore {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
+                timestamp_writes: queries
+                    .as_deref_mut()
+                    .and_then(|queries| queries.timestamp_writes()),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: frame_view,
                     resolve_target: None,
@@ -1461,6 +1509,9 @@ impl WgpuRendererCore {
                 }),
                 ..Default::default()
             });
+            if let Some(queries) = queries.as_deref_mut() {
+                queries.pass_began(&mut pass);
+            }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
 
             self.draw_instances(
@@ -1571,6 +1622,9 @@ impl WgpuRendererCore {
                     PrimitiveBatch::NativeViews(_) => {}
                 }
             }
+            if let Some(queries) = queries {
+                queries.pass_ending(&mut pass);
+            }
         }
 
         let submission = self
@@ -1654,7 +1708,7 @@ impl WgpuRendererCore {
                     .visible
                     .map(|coordinate| ScaledPixels(coordinate.0 as f32))
                     .into(),
-                content_mask: surface.content_mask.bounds.into(),
+                content_mask: surface.content_mask.into(),
                 kind: if is_srgb { 2 } else { 1 },
                 opacity: surface.opacity,
                 pad: [0; 2],
@@ -2389,6 +2443,219 @@ pub struct WgpuHeadlessRenderer {
     core: WgpuRendererCore,
     render_target: Option<HeadlessRenderTarget>,
     observed_error_generation: u64,
+    /// `None` when the device supports neither timestamp nor pipeline statistics queries.
+    #[cfg(feature = "bench-support")]
+    gpu_frame_profiler: Option<GpuFrameProfiler>,
+}
+
+/// Measures frames submitted by `render_scene` with GPU queries: a start and end
+/// timestamp and the vertex and fragment shader invocations of each render pass,
+/// summed per frame.
+///
+/// Query sets are added as frames are submitted, so rendering never waits on the
+/// GPU; all pending queries are resolved and read back when stats are taken.
+#[cfg(all(not(target_family = "wasm"), feature = "bench-support"))]
+struct GpuFrameProfiler {
+    device: wgpu::Device,
+    nanoseconds_per_tick: f64,
+    /// `None` when the device doesn't support timestamp queries.
+    timestamps: Option<QueryPool>,
+    /// `None` when the device doesn't support pipeline statistics queries.
+    pass_statistics: Option<QueryPool>,
+    /// How many render passes each pending frame recorded.
+    passes_per_frame: Vec<u32>,
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "bench-support"))]
+impl GpuFrameProfiler {
+    /// Results are written in flag declaration order: vertex, then fragment.
+    const PASS_STATISTICS: wgpu::PipelineStatisticsTypes =
+        wgpu::PipelineStatisticsTypes::VERTEX_SHADER_INVOCATIONS
+            .union(wgpu::PipelineStatisticsTypes::FRAGMENT_SHADER_INVOCATIONS);
+
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        let features = device.features();
+        let nanoseconds_per_tick = f64::from(queue.get_timestamp_period());
+        let timestamps = (features.contains(wgpu::Features::TIMESTAMP_QUERY)
+            && nanoseconds_per_tick > 0.0
+            && nanoseconds_per_tick.is_finite())
+        .then(|| QueryPool::new(wgpu::QueryType::Timestamp));
+        let pass_statistics = features
+            .contains(wgpu::Features::PIPELINE_STATISTICS_QUERY)
+            .then(|| QueryPool::new(wgpu::QueryType::PipelineStatistics(Self::PASS_STATISTICS)));
+        if timestamps.is_none() && pass_statistics.is_none() {
+            return None;
+        }
+        Some(Self {
+            device: device.clone(),
+            nanoseconds_per_tick,
+            timestamps,
+            pass_statistics,
+            passes_per_frame: Vec::new(),
+        })
+    }
+
+    fn take_stats(&mut self, queue: &wgpu::Queue) -> anyhow::Result<gpui::GpuStats> {
+        let mut stats = gpui::GpuStats::default();
+        let passes_per_frame = std::mem::take(&mut self.passes_per_frame);
+        if let Some(timestamps) = &mut self.timestamps {
+            let values = timestamps.read(&self.device, queue)?;
+            let mut passes = values.chunks_exact(2);
+            for pass_count in &passes_per_frame {
+                let ticks: u64 = passes
+                    .by_ref()
+                    .take(*pass_count as usize)
+                    .map(|pass| pass[1].saturating_sub(pass[0]))
+                    .sum();
+                stats.frame_times.push(std::time::Duration::from_nanos(
+                    (ticks as f64 * self.nanoseconds_per_tick) as u64,
+                ));
+            }
+        }
+        if let Some(pass_statistics) = &mut self.pass_statistics {
+            let values = pass_statistics.read(&self.device, queue)?;
+            let mut passes = values.chunks_exact(2);
+            for pass_count in &passes_per_frame {
+                let (vertex, fragment) = passes
+                    .by_ref()
+                    .take(*pass_count as usize)
+                    .fold((0, 0), |(vertex, fragment), pass| {
+                        (vertex + pass[0], fragment + pass[1])
+                    });
+                stats.vertex_shader_invocations.push(vertex);
+                stats.fragment_shader_invocations.push(fragment);
+            }
+        }
+        Ok(stats)
+    }
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "bench-support"))]
+impl FrameQueries for GpuFrameProfiler {
+    fn timestamp_writes(&mut self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        if let Some(passes) = self.passes_per_frame.last_mut() {
+            *passes += 1;
+        }
+        let timestamps = self.timestamps.as_mut()?;
+        let (query_set, start_index) = timestamps.reserve(&self.device, 2);
+        Some(wgpu::RenderPassTimestampWrites {
+            query_set,
+            beginning_of_pass_write_index: Some(start_index),
+            end_of_pass_write_index: Some(start_index + 1),
+        })
+    }
+
+    fn pass_began(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some(pass_statistics) = &mut self.pass_statistics {
+            let (query_set, query_index) = pass_statistics.reserve(&self.device, 1);
+            pass.begin_pipeline_statistics_query(query_set, query_index);
+        }
+    }
+
+    fn pass_ending(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.pass_statistics.is_some() {
+            pass.end_pipeline_statistics_query();
+        }
+    }
+}
+
+/// Query sets of one type, filled in order and read back all at once.
+#[cfg(all(not(target_family = "wasm"), feature = "bench-support"))]
+struct QueryPool {
+    ty: wgpu::QueryType,
+    sets: Vec<wgpu::QuerySet>,
+    reserved: u32,
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "bench-support"))]
+impl QueryPool {
+    const QUERIES_PER_SET: u32 = wgpu::QUERY_SET_MAX_QUERIES;
+
+    fn new(ty: wgpu::QueryType) -> Self {
+        Self {
+            ty,
+            sets: Vec::new(),
+            reserved: 0,
+        }
+    }
+
+    /// Reserves `count` consecutive queries in one query set, returning the set and
+    /// the first query's index. `count` must divide `QUERIES_PER_SET`.
+    fn reserve(&mut self, device: &wgpu::Device, count: u32) -> (&wgpu::QuerySet, u32) {
+        debug_assert_eq!(Self::QUERIES_PER_SET % count, 0);
+        let set_index = (self.reserved / Self::QUERIES_PER_SET) as usize;
+        if set_index == self.sets.len() {
+            self.sets
+                .push(device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("gpu_frame_profiler_queries"),
+                    ty: self.ty,
+                    count: Self::QUERIES_PER_SET,
+                }));
+        }
+        let query_index = self.reserved % Self::QUERIES_PER_SET;
+        self.reserved += count;
+        (&self.sets[set_index], query_index)
+    }
+
+    /// Waits for every query reserved since the last call and returns their
+    /// values in reservation order.
+    fn read(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> anyhow::Result<Vec<u64>> {
+        let reserved = std::mem::take(&mut self.reserved);
+        if reserved == 0 {
+            return Ok(Vec::new());
+        }
+        let values_per_query = match self.ty {
+            wgpu::QueryType::PipelineStatistics(types) => types.bits().count_ones(),
+            _ => 1,
+        };
+        let bytes_per_query = u64::from(values_per_query) * std::mem::size_of::<u64>() as u64;
+        let size = u64::from(reserved) * bytes_per_query;
+        let resolve_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_frame_profiler_resolve"),
+            size,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_frame_profiler_readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu_frame_profiler_encoder"),
+        });
+        let mut remaining = reserved;
+        for (index, query_set) in self.sets.iter().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            let queries = remaining.min(Self::QUERIES_PER_SET);
+            let offset = index as u64 * u64::from(Self::QUERIES_PER_SET) * bytes_per_query;
+            encoder.resolve_query_set(query_set, 0..queries, &resolve_buffer, offset);
+            remaining -= queries;
+        }
+        encoder.copy_buffer_to_buffer(&resolve_buffer, 0, &readback_buffer, 0, size);
+        let submission = queue.submit(std::iter::once(encoder.finish()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        readback_buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                sender.send(result).ok();
+            });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(30)),
+            })
+            .context("waiting for GPU frame queries")?;
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .context("receiving GPU frame queries")?
+            .context("mapping GPU frame queries")?;
+        let mapped = readback_buffer.slice(..).get_mapped_range()?;
+        Ok(bytemuck::cast_slice(&mapped).to_vec())
+    }
 }
 
 #[cfg(all(
@@ -2401,6 +2668,8 @@ impl WgpuHeadlessRenderer {
         // The device may be shared with earlier renderers; observe only errors raised from
         // here on, including any while this renderer builds its pipelines.
         let observed_error_generation = context.errors().current_generation();
+        #[cfg(feature = "bench-support")]
+        let gpu_frame_profiler = GpuFrameProfiler::new(&context.device, &context.queue);
         let atlas = Arc::new(WgpuAtlas::from_context(&context));
         let core = WgpuRendererCore::new(
             &context,
@@ -2414,6 +2683,8 @@ impl WgpuHeadlessRenderer {
             core,
             render_target: None,
             observed_error_generation,
+            #[cfg(feature = "bench-support")]
+            gpu_frame_profiler,
         })
     }
 
@@ -2474,7 +2745,12 @@ impl WgpuHeadlessRenderer {
         Ok(())
     }
 
-    fn render(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
+    fn render(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        time_on_gpu: bool,
+    ) -> anyhow::Result<()> {
         self.check_gpu_errors()?;
         self.ensure_render_target(size)?;
         let view = self
@@ -2483,8 +2759,32 @@ impl WgpuHeadlessRenderer {
             .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?
             .view
             .clone();
-        self.core
-            .render_frame(scene, &view, size, wgpu::Color::BLACK)?;
+        #[cfg(feature = "bench-support")]
+        let recorded_frame = self.gpu_frame_profiler.is_some() && time_on_gpu;
+        #[cfg(feature = "bench-support")]
+        let queries = self
+            .gpu_frame_profiler
+            .as_mut()
+            .filter(|_| time_on_gpu)
+            .map(|profiler| {
+                profiler.passes_per_frame.push(0);
+                profiler as &mut (dyn FrameQueries + 'static)
+            });
+        #[cfg(not(feature = "bench-support"))]
+        let queries = {
+            _ = time_on_gpu;
+            None
+        };
+        let result = self
+            .core
+            .render_frame(scene, &view, size, wgpu::Color::BLACK, queries);
+        #[cfg(feature = "bench-support")]
+        if result.is_err() && recorded_frame {
+            if let Some(profiler) = &mut self.gpu_frame_profiler {
+                profiler.passes_per_frame.pop();
+            }
+        }
+        result?;
         Ok(())
     }
 
@@ -2610,17 +2910,39 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> anyhow::Result<image::RgbaImage> {
-        self.render(scene, size)?;
+        self.render(scene, size, false)?;
         self.read_image()
     }
 
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
-        self.render(scene, size)
+        self.render(scene, size, true)
     }
 
     fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
         self.core.atlas.clone()
     }
+
+    #[cfg(feature = "bench-support")]
+    fn take_gpu_stats(&mut self) -> anyhow::Result<gpui::GpuStats> {
+        let Some(profiler) = &mut self.gpu_frame_profiler else {
+            return Err(gpui::GpuStatsUnsupported.into());
+        };
+        let stats = profiler.take_stats(&self.context.queue)?;
+        self.check_gpu_errors()?;
+        Ok(stats)
+    }
+}
+
+/// GPU queries a benchmark records around each render pass of a frame.
+trait FrameQueries {
+    /// Called before each render pass begins, for the pass's timestamp writes.
+    fn timestamp_writes(&mut self) -> Option<wgpu::RenderPassTimestampWrites<'_>>;
+
+    /// Called right after each of the frame's render passes begins.
+    fn pass_began(&mut self, pass: &mut wgpu::RenderPass<'_>);
+
+    /// Called right before each of the frame's render passes ends.
+    fn pass_ending(&mut self, pass: &mut wgpu::RenderPass<'_>);
 }
 
 fn instance_range(range: Range<usize>) -> Range<u32> {
@@ -2720,13 +3042,13 @@ mod tests {
             order: 0,
             border_style: BorderStyle::Solid,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask::new(bounds),
             background: color.into(),
             border_color: color,
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
             transformation: TransformationMatrix::unit(),
-            local_content_mask: ContentMask { bounds },
+            local_content_mask: ContentMask::new(bounds),
             pad: [0; 2],
         }
     }
@@ -2830,7 +3152,7 @@ mod tests {
         // Twice the size, around its center, the quad would cover the whole viewport,
         // but its content mask leaves only the left half.
         scene.insert_primitive(Quad {
-            content_mask: ContentMask { bounds: mask },
+            content_mask: ContentMask::new(mask),
             transformation: TransformationMatrix::unit()
                 .translate(Point {
                     x: ScaledPixels::from(32.0),
@@ -2926,9 +3248,9 @@ mod tests {
                     height: 8.0.into(),
                 },
             },
-            content_mask: ContentMask { bounds: viewport },
+            content_mask: ContentMask::new(viewport),
             corner_radii: Corners::default(),
-            local_content_mask: ContentMask { bounds: viewport },
+            local_content_mask: ContentMask::new(viewport),
             transformation: rotation_around(32.0, 32.0, std::f32::consts::FRAC_PI_4)
                 .translate(Point {
                     x: ScaledPixels::from(32.0),
@@ -2953,6 +3275,426 @@ mod tests {
         assert_pixel(&image, 21, 21, GREEN);
         assert_pixel(&image, 52, 52, BLACK);
         assert_pixel(&image, 30, 56, BLACK);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_clips_quad_to_rounded_content_mask() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(0.0),
+                y: ScaledPixels(0.0),
+            },
+            size: Size {
+                width: ScaledPixels(64.0),
+                height: ScaledPixels(64.0),
+            },
+        };
+
+        let mut rounded_quad = solid_quad(0.0, 0.0, 64.0, 64.0, gpui::red());
+        rounded_quad.content_mask = ContentMask::rounded(bounds, Corners::all(ScaledPixels(16.0)));
+
+        let mut scene = Scene::default();
+        // An opaque background behind an opaque rectangle quad with a rounded content mask
+        // verifies the child quad does not bypass the rounded clip via the opaque pass.
+        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        scene.insert_primitive(rounded_quad);
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        assert_pixel(&image, 0, 0, BLUE);
+        assert_pixel(&image, 63, 0, BLUE);
+        assert_pixel(&image, 0, 63, BLUE);
+        assert_pixel(&image, 63, 63, BLUE);
+        assert_pixel(&image, 3, 3, BLUE);
+
+        assert_pixel(&image, 32, 32, RED);
+        assert_pixel(&image, 32, 1, RED);
+        assert_pixel(&image, 1, 32, RED);
+        assert_pixel(&image, 62, 32, RED);
+        assert_pixel(&image, 32, 62, RED);
+        assert_pixel(&image, 5, 5, RED);
+
+        // Pixel (4, 4) has center (4.5, 4.5), distance ~= 16.26 from the top-left corner circle
+        // center (16, 16), so sdf ~= +0.26 and alpha ~= 0.24.
+        let edge = image.get_pixel(4, 4).0;
+        assert!(
+            edge[0] > 20 && edge[0] < 240 && edge[2] > 20 && edge[2] < 240,
+            "expected anti-aliased blend at corner edge (4, 4), got {edge:?}"
+        );
+
+        let mut top_left_only = solid_quad(0.0, 0.0, 64.0, 64.0, gpui::red());
+        top_left_only.content_mask = ContentMask::rounded(
+            bounds,
+            Corners {
+                top_left: ScaledPixels(16.0),
+                ..Corners::default()
+            },
+        );
+        let mut asymmetric_scene = Scene::default();
+        asymmetric_scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        asymmetric_scene.insert_primitive(top_left_only);
+        asymmetric_scene.finish();
+
+        let asymmetric_image =
+            renderer.render_scene_to_image(&asymmetric_scene, device_size(64, 64))?;
+        assert_pixel(&asymmetric_image, 0, 0, BLUE);
+        assert_pixel(&asymmetric_image, 63, 0, RED);
+        assert_pixel(&asymmetric_image, 0, 63, RED);
+        assert_pixel(&asymmetric_image, 63, 63, RED);
+
+        let bordered_rounded_quad = Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: ContentMask::rounded(bounds, Corners::all(ScaledPixels(16.0))),
+            background: gpui::red().into(),
+            border_color: gpui::blue(),
+            corner_radii: Corners::all(ScaledPixels(4.0)),
+            border_widths: Edges::all(ScaledPixels(4.0)),
+            transformation: TransformationMatrix::unit(),
+            local_content_mask: ContentMask::new(bounds),
+            pad: [0; 2],
+        };
+        let mut shaped_scene = Scene::default();
+        shaped_scene.insert_primitive(bordered_rounded_quad);
+        shaped_scene.finish();
+
+        let shaped_image = renderer.render_scene_to_image(&shaped_scene, device_size(64, 64))?;
+        // Pixels inside the quad's 4px corners but outside the 16px mask must stay uncolored.
+        assert_pixel(&shaped_image, 0, 0, BLACK);
+        assert_pixel(&shaped_image, 3, 3, BLACK);
+        assert_pixel(&shaped_image, 60, 3, BLACK);
+        assert_pixel(&shaped_image, 3, 60, BLACK);
+        assert_pixel(&shaped_image, 60, 60, BLACK);
+        assert_pixel(&shaped_image, 32, 1, BLUE);
+        assert_pixel(&shaped_image, 1, 32, BLUE);
+        assert_pixel(&shaped_image, 62, 32, BLUE);
+        assert_pixel(&shaped_image, 32, 62, BLUE);
+        assert_pixel(&shaped_image, 32, 32, RED);
+
+        // Oversized raw GPU corner radii clamp safely instead of inverting the SDF.
+        let mut oversized_quad = solid_quad(0.0, 0.0, 64.0, 64.0, gpui::red());
+        oversized_quad.content_mask =
+            ContentMask::rounded(bounds, Corners::all(ScaledPixels(9999.0)));
+        let mut oversized_scene = Scene::default();
+        oversized_scene.insert_primitive(oversized_quad);
+        oversized_scene.finish();
+
+        let oversized_image =
+            renderer.render_scene_to_image(&oversized_scene, device_size(64, 64))?;
+        assert_pixel(&oversized_image, 0, 0, BLACK);
+        assert_pixel(&oversized_image, 63, 63, BLACK);
+        assert_pixel(&oversized_image, 32, 32, RED);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_clips_path_and_underline_to_rounded_content_mask() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+
+        let mut builder = gpui::PathBuilder::fill();
+        builder.move_to(gpui::point(gpui::px(0.), gpui::px(0.)));
+        builder.line_to(gpui::point(gpui::px(64.), gpui::px(0.)));
+        builder.line_to(gpui::point(gpui::px(64.), gpui::px(64.)));
+        builder.line_to(gpui::point(gpui::px(0.), gpui::px(64.)));
+        builder.close();
+        let path = builder.build()?;
+        let path_mask = ContentMask::rounded(
+            gpui::Bounds {
+                origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                size: gpui::size(gpui::px(64.), gpui::px(64.)),
+            },
+            Corners {
+                top_left: gpui::px(16.),
+                ..Corners::default()
+            },
+        );
+        let mut path_scene = Scene::default();
+        path_scene.insert_primitive(PaintedPath::new(path, 1., path_mask, gpui::red().into()));
+        path_scene.finish();
+
+        let path_image = renderer.render_scene_to_image(&path_scene, device_size(64, 64))?;
+        assert_pixel(&path_image, 0, 0, BLACK);
+        assert_pixel(&path_image, 3, 3, BLACK);
+        assert_pixel(&path_image, 32, 32, RED);
+        assert_pixel(&path_image, 63, 63, RED);
+
+        let mask_bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(0.0),
+                y: ScaledPixels(0.0),
+            },
+            size: Size {
+                width: ScaledPixels(64.0),
+                height: ScaledPixels(64.0),
+            },
+        };
+        let underline_bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(0.0),
+                y: ScaledPixels(0.0),
+            },
+            size: Size {
+                width: ScaledPixels(64.0),
+                height: ScaledPixels(4.0),
+            },
+        };
+        let mut underline_scene = Scene::default();
+        underline_scene.insert_primitive(Underline {
+            order: 0,
+            pad: 0,
+            bounds: underline_bounds,
+            content_mask: ContentMask::rounded(
+                mask_bounds,
+                Corners {
+                    top_left: ScaledPixels(16.0),
+                    ..Corners::default()
+                },
+            ),
+            color: gpui::red(),
+            thickness: ScaledPixels(4.0),
+            wavy: false.into(),
+            transformation: TransformationMatrix::unit(),
+            local_content_mask: ContentMask::new(mask_bounds),
+        });
+        underline_scene.finish();
+
+        let underline_image =
+            renderer.render_scene_to_image(&underline_scene, device_size(64, 64))?;
+        assert_pixel(&underline_image, 0, 1, BLACK);
+        assert_pixel(&underline_image, 2, 1, BLACK);
+        assert_pixel(&underline_image, 32, 1, RED);
+        assert_pixel(&underline_image, 32, 2, RED);
+        assert_pixel(&underline_image, 60, 1, RED);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_clips_shadow_sprites_and_wavy_underline_to_rounded_content_mask()
+    -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(0.0),
+                y: ScaledPixels(0.0),
+            },
+            size: Size {
+                width: ScaledPixels(64.0),
+                height: ScaledPixels(64.0),
+            },
+        };
+        let rounded_mask = ContentMask::rounded(bounds, Corners::all(ScaledPixels(16.0)));
+
+        let mut shadow_scene = Scene::default();
+        shadow_scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(0.0),
+            bounds,
+            corner_radii: Corners::default(),
+            content_mask: rounded_mask,
+            color: gpui::red(),
+            shape_bounds: bounds,
+            shape_corner_radii: Corners::default(),
+            inset: false.into(),
+            pad: 0,
+            transformation: TransformationMatrix::unit(),
+            local_content_mask: rounded_mask,
+        });
+        shadow_scene.finish();
+
+        let shadow_image = renderer.render_scene_to_image(&shadow_scene, device_size(64, 64))?;
+        assert_pixel(&shadow_image, 0, 0, BLACK);
+        assert_pixel(&shadow_image, 3, 3, BLACK);
+        assert_pixel(&shadow_image, 63, 0, BLACK);
+        assert_pixel(&shadow_image, 0, 63, BLACK);
+        assert_pixel(&shadow_image, 63, 63, BLACK);
+        assert_pixel(&shadow_image, 32, 32, RED);
+        assert_pixel(&shadow_image, 32, 1, RED);
+        assert_pixel(&shadow_image, 1, 32, RED);
+
+        let tile_size = device_size(64, 64);
+        let mono_tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(
+                gpui::AtlasKey::Svg(gpui::RenderSvgParams {
+                    path: gpui::SharedString::from("rounded-mask-test-mono"),
+                    size: tile_size,
+                }),
+                &mut || {
+                    Ok(Some((
+                        tile_size,
+                        std::borrow::Cow::Owned(vec![255u8; 64 * 64]),
+                    )))
+                },
+            )?
+            .expect("monochrome atlas tile should be allocated");
+
+        let mut mono_scene = Scene::default();
+        mono_scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: gpui::SpriteAnimationId::NONE,
+            tile: mono_tile,
+            bounds,
+            content_mask: rounded_mask,
+            color: gpui::red(),
+            transformation: gpui::TransformationMatrix::unit(),
+            local_content_mask: rounded_mask,
+        });
+        mono_scene.finish();
+
+        let mono_image = renderer.render_scene_to_image(&mono_scene, device_size(64, 64))?;
+        assert_pixel(&mono_image, 0, 0, BLACK);
+        assert_pixel(&mono_image, 3, 3, BLACK);
+        assert_pixel(&mono_image, 63, 0, BLACK);
+        assert_pixel(&mono_image, 0, 63, BLACK);
+        assert_pixel(&mono_image, 63, 63, BLACK);
+        assert_pixel(&mono_image, 32, 32, RED);
+        assert_pixel(&mono_image, 32, 1, RED);
+        assert_pixel(&mono_image, 1, 32, RED);
+
+        let poly_tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(
+                gpui::AtlasKey::Image(gpui::RenderImageParams {
+                    image_id: gpui::ImageId(1),
+                    frame_index: 0,
+                }),
+                &mut || {
+                    Ok(Some((
+                        tile_size,
+                        std::borrow::Cow::Owned([0u8, 0, 255, 255].repeat(64 * 64)),
+                    )))
+                },
+            )?
+            .expect("polychrome atlas tile should be allocated");
+
+        let mut poly_scene = Scene::default();
+        poly_scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile: poly_tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: rounded_mask,
+            corner_radii: Corners::default(),
+            transformation: TransformationMatrix::unit(),
+            local_content_mask: rounded_mask,
+        });
+        poly_scene.finish();
+
+        let poly_image = renderer.render_scene_to_image(&poly_scene, device_size(64, 64))?;
+        assert_pixel(&poly_image, 0, 0, BLACK);
+        assert_pixel(&poly_image, 3, 3, BLACK);
+        assert_pixel(&poly_image, 63, 0, BLACK);
+        assert_pixel(&poly_image, 0, 63, BLACK);
+        assert_pixel(&poly_image, 63, 63, BLACK);
+        assert_pixel(&poly_image, 32, 32, RED);
+        assert_pixel(&poly_image, 32, 1, RED);
+        assert_pixel(&poly_image, 1, 32, RED);
+
+        let wavy_bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(0.0),
+                y: ScaledPixels(0.0),
+            },
+            size: Size {
+                width: ScaledPixels(64.0),
+                height: ScaledPixels(12.0),
+            },
+        };
+        let mut wavy_scene = Scene::default();
+        wavy_scene.insert_primitive(Underline {
+            order: 0,
+            pad: 0,
+            bounds: wavy_bounds,
+            content_mask: rounded_mask,
+            color: gpui::red(),
+            thickness: ScaledPixels(4.0),
+            wavy: true.into(),
+            transformation: TransformationMatrix::unit(),
+            local_content_mask: rounded_mask,
+        });
+        wavy_scene.finish();
+
+        let wavy_image = renderer.render_scene_to_image(&wavy_scene, device_size(64, 64))?;
+        // (1, 6) and (62, 3) lie on the wavy stroke centerline but outside the 16px top corners.
+        assert_pixel(&wavy_image, 0, 6, BLACK);
+        assert_pixel(&wavy_image, 1, 6, BLACK);
+        assert_pixel(&wavy_image, 62, 3, BLACK);
+        assert_pixel(&wavy_image, 35, 5, RED);
+        assert_pixel(&wavy_image, 36, 6, RED);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "bench-support"))]
+    #[test]
+    fn headless_renderer_measures_each_rendered_frame_on_the_gpu() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let Some(profiler) = &renderer.gpu_frame_profiler else {
+            assert!(renderer.take_gpu_stats().is_err());
+            return Ok(());
+        };
+        let has_timestamps = profiler.timestamps.is_some();
+        let has_pass_statistics = profiler.pass_statistics.is_some();
+
+        let mut quad_scene = Scene::default();
+        quad_scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red()));
+        quad_scene.finish();
+
+        let mut builder = gpui::PathBuilder::fill();
+        builder.move_to(gpui::point(gpui::px(0.), gpui::px(0.)));
+        builder.line_to(gpui::point(gpui::px(16.), gpui::px(0.)));
+        builder.line_to(gpui::point(gpui::px(16.), gpui::px(16.)));
+        builder.close();
+        let path = builder.build()?;
+        let content_mask = ContentMask::new(gpui::Bounds {
+            origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+            size: gpui::size(gpui::px(32.), gpui::px(32.)),
+        });
+        let mut path_scene = Scene::default();
+        path_scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red()));
+        path_scene.insert_primitive(PaintedPath::new(
+            path,
+            1.,
+            content_mask,
+            gpui::blue().into(),
+        ));
+        path_scene.finish();
+
+        // More frames than one query set holds, to cover adding query sets.
+        let frame_count = QueryPool::QUERIES_PER_SET as usize + 3;
+        for frame in 0..frame_count {
+            let scene = if frame % 2 == 0 {
+                &quad_scene
+            } else {
+                &path_scene
+            };
+            renderer.render_scene(scene, device_size(32, 32))?;
+        }
+        renderer.render_scene_to_image(&quad_scene, device_size(32, 32))?;
+
+        let stats = renderer.take_gpu_stats()?;
+        let expected_frames = |supported: bool| if supported { frame_count } else { 0 };
+        assert_eq!(stats.frame_times.len(), expected_frames(has_timestamps));
+        assert_eq!(
+            stats.fragment_shader_invocations.len(),
+            expected_frames(has_pass_statistics)
+        );
+        // Invocations are deterministic, and adding a path draws more fragments.
+        for (frame, invocations) in stats.fragment_shader_invocations.iter().enumerate() {
+            assert_eq!(invocations, &stats.fragment_shader_invocations[frame % 2]);
+        }
+        if let [quad_frame, path_frame, ..] = stats.fragment_shader_invocations.as_slice() {
+            assert!(path_frame > quad_frame && *quad_frame > 0);
+        }
+
+        assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
         Ok(())
     }
 
@@ -3163,9 +3905,7 @@ mod tests {
         gpui::PaintSurface {
             order: 0,
             bounds: scaled_bounds(x, width),
-            content_mask: ContentMask {
-                bounds: scaled_bounds(x, mask_width),
-            },
+            content_mask: ContentMask::new(scaled_bounds(x, mask_width)),
             opacity,
             source: gpui::SurfaceSource::Custom(surface),
         }
@@ -3556,15 +4296,15 @@ mod tests {
 
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
-        assert_eq!(std::mem::size_of::<Quad>(), 52 * 4);
-        assert_eq!(std::mem::size_of::<Shadow>(), 38 * 4);
+        assert_eq!(std::mem::size_of::<Quad>(), 60 * 4);
+        assert_eq!(std::mem::size_of::<Shadow>(), 46 * 4);
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
         assert_eq!(std::mem::size_of::<PathCurve>(), 10 * 4);
-        assert_eq!(std::mem::size_of::<PathPaint>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<Underline>(), 26 * 4);
-        assert_eq!(std::mem::size_of::<MonochromeSprite>(), 32 * 4);
-        assert_eq!(std::mem::size_of::<SubpixelSprite>(), 32 * 4);
-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 34 * 4);
+        assert_eq!(std::mem::size_of::<PathPaint>(), 32 * 4);
+        assert_eq!(std::mem::size_of::<Underline>(), 34 * 4);
+        assert_eq!(std::mem::size_of::<MonochromeSprite>(), 40 * 4);
+        assert_eq!(std::mem::size_of::<SubpixelSprite>(), 40 * 4);
+        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 42 * 4);
     }
 
     #[test]
@@ -3592,6 +4332,12 @@ mod tests {
                         width: 7.0.into(),
                         height: 8.0.into(),
                     },
+                },
+                corner_radii: Corners {
+                    top_left: 9.0.into(),
+                    top_right: 10.0.into(),
+                    bottom_right: 34.0.into(),
+                    bottom_left: 35.0.into(),
                 },
             },
             background: linear_gradient(
@@ -3649,8 +4395,14 @@ mod tests {
                         height: 43.0.into(),
                     },
                 },
+                corner_radii: Corners {
+                    top_left: 44.0.into(),
+                    top_right: 45.0.into(),
+                    bottom_right: 46.0.into(),
+                    bottom_left: 47.0.into(),
+                },
             },
-            pad: [44, 45],
+            pad: [48, 49],
         };
 
         let bytes = unsafe { WgpuRendererCore::instance_bytes(std::slice::from_ref(&quad)) };
@@ -3668,6 +4420,10 @@ mod tests {
                 6.0_f32.to_bits(),
                 7.0_f32.to_bits(),
                 8.0_f32.to_bits(),
+                9.0_f32.to_bits(),
+                10.0_f32.to_bits(),
+                34.0_f32.to_bits(),
+                35.0_f32.to_bits(),
                 1,
                 1,
                 0,
@@ -3708,8 +4464,12 @@ mod tests {
                 41.0_f32.to_bits(),
                 42.0_f32.to_bits(),
                 43.0_f32.to_bits(),
-                44,
-                45,
+                44.0_f32.to_bits(),
+                45.0_f32.to_bits(),
+                46.0_f32.to_bits(),
+                47.0_f32.to_bits(),
+                48,
+                49,
             ]
         );
     }

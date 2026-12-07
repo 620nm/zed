@@ -134,7 +134,7 @@ fn run_example() {
             cx.activate(false);
             cx.new(|_| TransformationExample)
         })
-        .expect("failed to open window");
+        .detach_and_log_err(cx);
     });
 }
 

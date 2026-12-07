@@ -1959,7 +1959,7 @@ mod tests {
             "both functions must agree on the keycode offset"
         );
 
-        let mut seen = collections::HashSet::default();
+        let mut seen = gpui_util::collections::FxHashSet::default();
         for keycode in 0..1024 {
             if let Some(key) = physical_key_from_xkb(Keycode::new(keycode)) {
                 assert!(seen.insert(key), "{key} is mapped from two keycodes");
@@ -2308,6 +2308,7 @@ mod display_mode_tests {
                         .update(|cx| {
                             cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Blank))
                         })
+                        .await
                         .expect("headless mode opens headless windows");
                     let attach = cx.update(|cx| {
                         cx.request_windowing(WindowingRequest::Windowed(
