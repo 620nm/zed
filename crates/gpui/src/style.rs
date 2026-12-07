@@ -661,6 +661,12 @@ impl Style {
 
     /// Get the content mask for this element style, based on the given bounds.
     /// If the element does not hide its overflow, this will return `None`.
+    ///
+    /// The mask is inset by visible borders, and its corners are rounded to stay inside the
+    /// border's inner edge. With unequal adjacent border widths that edge is elliptical, and the
+    /// mask uses the smallest circular corner inside it. If that circle is larger than half of the
+    /// mask's shorter side, it is clamped to fit, and content can draw into the inner curve of the
+    /// border, which is painted over it.
     pub fn overflow_mask(
         &self,
         bounds: Bounds<Pixels>,
@@ -716,13 +722,30 @@ impl Style {
                     let inset_right = bounds.right() - mask_bounds.right();
                     let inset_top = mask_bounds.top() - bounds.top();
                     let inset_bottom = bounds.bottom() - mask_bounds.bottom();
+                    // A border's inner edge is an ellipse with radii `outer - inset` along each
+                    // axis, and its inner corner is square once either inset reaches the outer
+                    // radius. The smallest circle tangent to both inset edges that stays inside
+                    // that ellipse has the larger of the ellipse's radii.
+                    let inner_radius = |outer: Pixels, inset_x: Pixels, inset_y: Pixels| {
+                        if inset_x >= outer || inset_y >= outer {
+                            px(0.)
+                        } else {
+                            outer - inset_x.min(inset_y)
+                        }
+                    };
                     Corners {
-                        top_left: (outer_radii.top_left - inset_left.max(inset_top)).max(px(0.)),
-                        top_right: (outer_radii.top_right - inset_right.max(inset_top)).max(px(0.)),
-                        bottom_right: (outer_radii.bottom_right - inset_right.max(inset_bottom))
-                            .max(px(0.)),
-                        bottom_left: (outer_radii.bottom_left - inset_left.max(inset_bottom))
-                            .max(px(0.)),
+                        top_left: inner_radius(outer_radii.top_left, inset_left, inset_top),
+                        top_right: inner_radius(outer_radii.top_right, inset_right, inset_top),
+                        bottom_right: inner_radius(
+                            outer_radii.bottom_right,
+                            inset_right,
+                            inset_bottom,
+                        ),
+                        bottom_left: inner_radius(
+                            outer_radii.bottom_left,
+                            inset_left,
+                            inset_bottom,
+                        ),
                     }
                     .clamp_radii_for_quad_size(mask_bounds.size)
                 };
