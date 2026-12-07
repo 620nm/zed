@@ -24,6 +24,10 @@ fn fs_subpixel_sprite(input: MonoSpriteVarying) -> SubpixelSpriteFragmentOutput 
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
         let sprite = load_mono_sprite(input.sprite_id);
         mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
+        if (is_transformed(sprite.transformation)
+            && has_rounded_corners(sprite.local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, sprite.local_content_mask, sprite.transformation);
+        }
     }
 
     var out = SubpixelSpriteFragmentOutput();

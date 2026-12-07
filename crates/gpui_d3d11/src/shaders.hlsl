@@ -146,8 +146,12 @@ float2 transform_position(float2 position, TransformationMatrix transformation) 
 // Where a position in the viewport lies within the bounds of a transformed primitive.
 float2 untransform_position(float2 position, TransformationMatrix transformation) {
     float2x2 rotation_scale = transformation.rotation_scale;
+    float det = determinant(rotation_scale);
+    if (!(abs(det) > 0.0)) {
+        return float2(0.0, 0.0);
+    }
     float2x2 inverse = float2x2(rotation_scale._22, -rotation_scale._12,
-                                -rotation_scale._21, rotation_scale._11) / determinant(rotation_scale);
+                                -rotation_scale._21, rotation_scale._11) / det;
     return mul(position - transformation.translation, inverse);
 }
 
@@ -359,6 +363,9 @@ float content_mask_alpha(float2 pt, ContentMask mask) {
     if (!has_rounded_corners(mask.corner_radii)) {
         return 1.0;
     }
+    if (!(mask.bounds.size.x > 0.0 && mask.bounds.size.y > 0.0)) {
+        return 0.0;
+    }
     float2 half_size = mask.bounds.size / 2.0;
     float max_radius = max(0.0, min(half_size.x, half_size.y));
     float2 center = mask.bounds.origin + half_size;
@@ -367,6 +374,47 @@ float content_mask_alpha(float2 pt, ContentMask mask) {
     float2 corner_to_point = abs(center_to_point) - half_size;
     float2 corner_center_to_point = corner_to_point + corner_radius;
     return saturate(0.5 - quad_sdf_impl(corner_center_to_point, corner_radius));
+}
+
+float content_mask_alpha_transformed(float2 window_position, ContentMask mask, TransformationMatrix transformation) {
+    if (!has_rounded_corners(mask.corner_radii)) {
+        return 1.0;
+    }
+    if (!(mask.bounds.size.x > 0.0 && mask.bounds.size.y > 0.0)) {
+        return 0.0;
+    }
+    float2x2 rotation_scale = transformation.rotation_scale;
+    float det = determinant(rotation_scale);
+    if (!(abs(det) > 0.0)) {
+        return 0.0;
+    }
+    float2x2 inverse = float2x2(rotation_scale._22, -rotation_scale._12,
+                                -rotation_scale._21, rotation_scale._11) / det;
+    float2 local_position = mul(window_position - transformation.translation, inverse);
+    float2 half_size = mask.bounds.size / 2.0;
+    float max_radius = max(0.0, min(half_size.x, half_size.y));
+    float2 center = mask.bounds.origin + half_size;
+    float2 center_to_point = local_position - center;
+    float corner_radius = clamp(pick_corner_radius(center_to_point, mask.corner_radii), 0.0, max_radius);
+    float2 corner_to_point = abs(center_to_point) - half_size;
+    float2 corner_center_to_point = corner_to_point + corner_radius;
+    float local_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+
+    float2 quadrant_sign = float2(center_to_point.x < 0.0 ? -1.0 : 1.0,
+                                  center_to_point.y < 0.0 ? -1.0 : 1.0);
+    float2 local_normal;
+    if (corner_radius > 0.0 && corner_center_to_point.x > 0.0 && corner_center_to_point.y > 0.0) {
+        local_normal = quadrant_sign * normalize(corner_center_to_point);
+    } else if (corner_center_to_point.x >= corner_center_to_point.y) {
+        local_normal = float2(quadrant_sign.x, 0.0);
+    } else {
+        local_normal = float2(0.0, quadrant_sign.y);
+    }
+    float grad_len = length(mul(inverse, local_normal));
+    if (!(grad_len > 0.0)) {
+        return 0.0;
+    }
+    return saturate(0.5 - local_sdf / grad_len);
 }
 
 PreparedBackground prepare_background(Background background) {
@@ -634,15 +682,21 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     // `1.0 / pixel_scale` units.
     float2 position = input.position.xy;
     float pixel_scale = 1.0;
+    float mask_alpha = content_mask_alpha(input.position.xy, quad.content_mask);
     if (is_transformed(quad.transformation)) {
         if (any(distance_from_clip_rect_impl(position, quad.content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         position = untransform_position(position, quad.transformation);
-        if (any(distance_from_clip_rect_impl(position, quad.local_content_mask.bounds) < 0.0)) {
+        pixel_scale = transformation_scale(quad.transformation);
+        if (has_rounded_corners(quad.local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, quad.local_content_mask, quad.transformation);
+            if (!(mask_alpha > 0.0)) {
+                return float4(0.0, 0.0, 0.0, 0.0);
+            }
+        } else if (any(distance_from_clip_rect_impl(position, quad.local_content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
-        pixel_scale = transformation_scale(quad.transformation);
     }
 
     float4 background =
@@ -705,7 +759,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
 
     // Fast path for points that must be part of the background
     if (is_within_inner_straight_border && !is_near_rounded_corner) {
-        return background * float4(1.0, 1.0, 1.0, content_mask_alpha(input.position.xy, quad.content_mask));
+        return background * float4(1.0, 1.0, 1.0, mask_alpha);
     }
 
     // Signed distance of the point to the outside edge of the quad's border
@@ -915,7 +969,6 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
         color = over(background, border_color);
     }
 
-    float mask_alpha = content_mask_alpha(input.position.xy, quad.content_mask);
     return color * float4(1.0, 1.0, 1.0, saturate((antialias_threshold - outer_sdf) * pixel_scale) * mask_alpha);
 }
 
@@ -1080,15 +1133,21 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
     // `1.0 / pixel_scale` units.
     float2 position = input.position.xy;
     float pixel_scale = 1.0;
+    float mask_alpha = content_mask_alpha(input.position.xy, shadow.content_mask);
     if (is_transformed(shadow.transformation)) {
         if (any(distance_from_clip_rect_impl(position, shadow.content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         position = untransform_position(position, shadow.transformation);
-        if (any(distance_from_clip_rect_impl(position, shadow.local_content_mask.bounds) < 0.0)) {
+        pixel_scale = transformation_scale(shadow.transformation);
+        if (has_rounded_corners(shadow.local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, shadow.local_content_mask, shadow.transformation);
+            if (!(mask_alpha > 0.0)) {
+                return float4(0.0, 0.0, 0.0, 0.0);
+            }
+        } else if (any(distance_from_clip_rect_impl(position, shadow.local_content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
-        pixel_scale = transformation_scale(shadow.transformation);
     }
 
     float alpha;
@@ -1108,7 +1167,7 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
         alpha *= saturate(0.5 - element_distance * pixel_scale);
     }
 
-    alpha *= content_mask_alpha(input.position.xy, shadow.content_mask);
+    alpha *= mask_alpha;
     return input.color * float4(1., 1., 1., alpha);
 }
 
@@ -1372,10 +1431,15 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         position = untransform_position(position, underline.transformation);
-        if (any(distance_from_clip_rect_impl(position, underline.local_content_mask.bounds) < 0.0)) {
+        pixel_scale = transformation_scale(underline.transformation);
+        if (has_rounded_corners(underline.local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, underline.local_content_mask, underline.transformation);
+            if (!(mask_alpha > 0.0)) {
+                return float4(0.0, 0.0, 0.0, 0.0);
+            }
+        } else if (any(distance_from_clip_rect_impl(position, underline.local_content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
-        pixel_scale = transformation_scale(underline.transformation);
         if (underline.wavy == 0u) {
             Corners square_corners = { 0.0, 0.0, 0.0, 0.0 };
             float distance = quad_sdf(position, underline.bounds, square_corners);
@@ -1437,8 +1501,12 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
     float4 device_position =
         to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
     float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask.bounds, sprite.transformation);
+    bool has_local_rounded_mask = is_transformed(sprite.transformation)
+        && has_rounded_corners(sprite.local_content_mask.corner_radii);
     float2 local_position = unit_vertex * sprite.bounds.size + sprite.bounds.origin;
-    float4 local_clip_distance = distance_from_clip_rect_impl(local_position, sprite.local_content_mask.bounds);
+    float4 local_clip_distance = has_local_rounded_mask
+        ? float4(1.0, 1.0, 1.0, 1.0)
+        : distance_from_clip_rect_impl(local_position, sprite.local_content_mask.bounds);
     float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
     float4 color = hsla_to_rgba(sprite.color);
 
@@ -1448,7 +1516,8 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
     output.color = color;
     output.clip_distance = clip_distance;
     output.local_clip_distance = local_clip_distance;
-    bool simple = !has_rounded_corners(sprite.content_mask.corner_radii);
+    bool simple = !has_rounded_corners(sprite.content_mask.corner_radii)
+        && !has_local_rounded_mask;
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     return output;
 }
@@ -1510,6 +1579,10 @@ float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Targe
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
         MonochromeSprite sprite = mono_sprites[input.sprite_id];
         mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
+        if (is_transformed(sprite.transformation)
+            && has_rounded_corners(sprite.local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, sprite.local_content_mask, sprite.transformation);
+        }
     }
     return float4(input.color.rgb, input.color.a * alpha_corrected * mask_alpha);
 }
@@ -1528,6 +1601,10 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
         MonochromeSprite sprite = mono_sprites[input.sprite_id];
         mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
+        if (is_transformed(sprite.transformation)
+            && has_rounded_corners(sprite.local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, sprite.local_content_mask, sprite.transformation);
+        }
     }
 
     SubpixelSpriteFragmentOutput output;
@@ -1605,15 +1682,21 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     // `1.0 / pixel_scale` units.
     float2 position = input.position.xy;
     float pixel_scale = 1.0;
+    float mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
     if (is_transformed(sprite.transformation)) {
         if (any(distance_from_clip_rect_impl(position, sprite.content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         position = untransform_position(position, sprite.transformation);
-        if (any(distance_from_clip_rect_impl(position, sprite.local_content_mask.bounds) < 0.0)) {
+        pixel_scale = transformation_scale(sprite.transformation);
+        if (has_rounded_corners(sprite.local_content_mask.corner_radii)) {
+            mask_alpha *= content_mask_alpha_transformed(input.position.xy, sprite.local_content_mask, sprite.transformation);
+            if (!(mask_alpha > 0.0)) {
+                return float4(0.0, 0.0, 0.0, 0.0);
+            }
+        } else if (any(distance_from_clip_rect_impl(position, sprite.local_content_mask.bounds) < 0.0)) {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
-        pixel_scale = transformation_scale(sprite.transformation);
 
         // The geometry reaches past the sprite to antialias its edges, so the sample is
         // kept within the sprite's tile, away from its neighbors in the atlas.
@@ -1630,7 +1713,6 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
         color.rgb = dot(color.rgb, GRAYSCALE_FACTORS);
     }
     float distance = quad_sdf(position, sprite.bounds, sprite.corner_radii);
-    float mask_alpha = content_mask_alpha(input.position.xy, sprite.content_mask);
     color.a *= input.opacity * saturate(0.5 - distance * pixel_scale) * mask_alpha;
     return color;
 }

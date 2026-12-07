@@ -3206,6 +3206,280 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn headless_renderer_clips_transformed_quad_to_rotated_rounded_local_content_mask()
+    -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = Bounds {
+            origin: Point {
+                x: ScaledPixels(0.0),
+                y: ScaledPixels(0.0),
+            },
+            size: Size {
+                width: ScaledPixels(64.0),
+                height: ScaledPixels(64.0),
+            },
+        };
+        let local_mask_bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(12.0),
+                y: ScaledPixels(12.0),
+            },
+            size: Size {
+                width: ScaledPixels(40.0),
+                height: ScaledPixels(40.0),
+            },
+        };
+        let local_rounded_mask =
+            ContentMask::rounded(local_mask_bounds, Corners::all(ScaledPixels(12.0)));
+        let rotation = rotation_around(32.0, 32.0, std::f32::consts::FRAC_PI_4);
+
+        // Oversized child quad [0, 64]^2 rotated 45 degrees inside a [12, 52]^2 local mask with
+        // 12px rounded corners. Unrounded diamond tips sit near (32, 3.72), (32, 60.28),
+        // (3.72, 32), (60.28, 32), while the rounded arcs end near y = 8.69 / 55.31 and
+        // x = 8.69 / 55.31.
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        scene.insert_primitive(Quad {
+            content_mask: ContentMask::new(viewport),
+            transformation: rotation,
+            local_content_mask: local_rounded_mask,
+            ..solid_quad(0.0, 0.0, 64.0, 64.0, gpui::red())
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        // Clipped-off rotated corners lie inside the rotated diamond bounds but outside the 12px
+        // rotated rounded arcs.
+        assert_pixel(&image, 32, 6, BLUE);
+        assert_pixel(&image, 32, 57, BLUE);
+        assert_pixel(&image, 6, 32, BLUE);
+        assert_pixel(&image, 57, 32, BLUE);
+        // Outside rotated straight edge of local mask (still inside child quad).
+        assert_pixel(&image, 14, 14, BLUE);
+        // Interior pixels inside the rotated rounded mask stay solid red.
+        assert_pixel(&image, 32, 32, RED);
+        assert_pixel(&image, 32, 12, RED);
+        assert_pixel(&image, 32, 51, RED);
+        assert_pixel(&image, 12, 32, RED);
+        assert_pixel(&image, 51, 32, RED);
+        assert_pixel(&image, 22, 22, RED);
+        // Pixel (32, 8) has center (32.5, 8.5), distance ~= 12.20 from the rotated top-left
+        // corner circle center (32.0, 20.69), so sdf ~= +0.20 and alpha ~= 0.30.
+        let edge = image.get_pixel(32, 8).0;
+        assert!(
+            edge[0] > 20 && edge[0] < 240 && edge[2] > 20 && edge[2] < 240,
+            "expected anti-aliased blend at rotated rounded corner edge (32, 8), got {edge:?}"
+        );
+
+        // Also verify rotated MonochromeSprite clips smoothly to rotated rounded local_content_mask.
+        let tile_size = device_size(64, 64);
+        let mono_tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(
+                gpui::AtlasKey::Svg(gpui::RenderSvgParams {
+                    path: gpui::SharedString::from("rotated-rounded-mask-test-mono"),
+                    size: tile_size,
+                }),
+                &mut || {
+                    Ok(Some((
+                        tile_size,
+                        std::borrow::Cow::Owned(vec![255u8; 64 * 64]),
+                    )))
+                },
+            )?
+            .expect("monochrome atlas tile should be allocated");
+
+        let mut mono_scene = Scene::default();
+        mono_scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        mono_scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: gpui::SpriteAnimationId::NONE,
+            tile: mono_tile,
+            bounds: viewport,
+            content_mask: ContentMask::new(viewport),
+            color: gpui::red(),
+            transformation: rotation,
+            local_content_mask: local_rounded_mask,
+        });
+        mono_scene.finish();
+
+        let mono_image = renderer.render_scene_to_image(&mono_scene, device_size(64, 64))?;
+        assert_pixel(&mono_image, 32, 6, BLUE);
+        assert_pixel(&mono_image, 32, 57, BLUE);
+        assert_pixel(&mono_image, 6, 32, BLUE);
+        assert_pixel(&mono_image, 57, 32, BLUE);
+        assert_pixel(&mono_image, 32, 32, RED);
+        assert_pixel(&mono_image, 32, 12, RED);
+        // Verify rotated MonochromeSprite keeps smooth AA across curved corners and across
+        // rotated straight edges even on the outer half of the AA ramp (sdf in (0, 0.5), where
+        // a hard local_clip_distance < 0 cull would snap alpha to 0).
+        let mono_corner_edge = mono_image.get_pixel(32, 8).0;
+        assert!(
+            mono_corner_edge[0] > 20
+                && mono_corner_edge[0] < 240
+                && mono_corner_edge[2] > 20
+                && mono_corner_edge[2] < 240,
+            "expected anti-aliased blend on rotated MonochromeSprite corner edge (32, 8), got {mono_corner_edge:?}"
+        );
+        // With half-size 19.5 ([12.5, 51.5]^2), pixel (18, 17) center (18.5, 17.5) maps to
+        // local_x ~= 12.201 (< 12.5), giving sdf ~= +0.299 and alpha ~= 0.201 along the straight
+        // rotated edge.
+        let inset_local_mask = ContentMask::rounded(
+            Bounds {
+                origin: Point {
+                    x: ScaledPixels(12.5),
+                    y: ScaledPixels(12.5),
+                },
+                size: Size {
+                    width: ScaledPixels(39.0),
+                    height: ScaledPixels(39.0),
+                },
+            },
+            Corners::all(ScaledPixels(12.0)),
+        );
+        let mut inset_mono_scene = Scene::default();
+        inset_mono_scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        inset_mono_scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: gpui::SpriteAnimationId::NONE,
+            tile: mono_tile,
+            bounds: viewport,
+            content_mask: ContentMask::new(viewport),
+            color: gpui::red(),
+            transformation: rotation,
+            local_content_mask: inset_local_mask,
+        });
+        inset_mono_scene.finish();
+        let inset_mono_image =
+            renderer.render_scene_to_image(&inset_mono_scene, device_size(64, 64))?;
+        let mono_straight_edge = inset_mono_image.get_pixel(18, 17).0;
+        assert!(
+            mono_straight_edge[0] > 20
+                && mono_straight_edge[0] < 200
+                && mono_straight_edge[2] > 50
+                && mono_straight_edge[2] < 240,
+            "expected outer-half AA blend on rotated MonochromeSprite straight edge (18, 17), got {mono_straight_edge:?}"
+        );
+
+        // Non-uniform scale (4x wide, 0.25x tall, det = 1) must keep 1-device-pixel AA along
+        // both stretched and compressed axes rather than blurring X to 4px or aliasing Y.
+        let non_uniform = TransformationMatrix::unit()
+            .translate(Point {
+                x: ScaledPixels(32.0),
+                y: ScaledPixels(32.0),
+            })
+            .scale(Size {
+                width: 4.0,
+                height: 0.25,
+            })
+            .translate(Point {
+                x: ScaledPixels(-32.0),
+                y: ScaledPixels(-32.0),
+            });
+        // Local mask [28, 36] x [-16, 80] maps to window [16, 48] x [20, 44].
+        let non_uniform_mask = ContentMask::rounded(
+            Bounds {
+                origin: Point {
+                    x: ScaledPixels(28.0),
+                    y: ScaledPixels(-16.0),
+                },
+                size: Size {
+                    width: ScaledPixels(8.0),
+                    height: ScaledPixels(96.0),
+                },
+            },
+            Corners::all(ScaledPixels(1.0)),
+        );
+        let mut non_uniform_scene = Scene::default();
+        non_uniform_scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        non_uniform_scene.insert_primitive(Quad {
+            content_mask: ContentMask::new(viewport),
+            transformation: non_uniform,
+            local_content_mask: non_uniform_mask,
+            ..solid_quad(20.0, -40.0, 24.0, 144.0, gpui::red())
+        });
+        non_uniform_scene.finish();
+        let non_uniform_image =
+            renderer.render_scene_to_image(&non_uniform_scene, device_size(64, 64))?;
+        // Vertical edge is at window x = 16.0: pixel x=15 (center 15.5) is 0.5px outside -> solid
+        // blue; pixel x=16 (center 16.5) is 0.5px inside -> solid red (sharp 1px transition, not
+        // blurred out to x=14/18).
+        assert_pixel(&non_uniform_image, 15, 32, BLUE);
+        assert_pixel(&non_uniform_image, 16, 32, RED);
+        assert_pixel(&non_uniform_image, 47, 32, RED);
+        assert_pixel(&non_uniform_image, 48, 32, BLUE);
+        // Horizontal edge is at window y = 20.0: pixel y=19 (center 19.5) is 0.5px outside -> solid
+        // blue; pixel y=20 (center 20.5) is 0.5px inside -> solid red.
+        assert_pixel(&non_uniform_image, 32, 19, BLUE);
+        assert_pixel(&non_uniform_image, 32, 20, RED);
+        assert_pixel(&non_uniform_image, 32, 43, RED);
+        assert_pixel(&non_uniform_image, 32, 44, BLUE);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_clips_transformed_quad_to_outer_rounded_content_mask() -> anyhow::Result<()>
+    {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = Bounds {
+            origin: Point {
+                x: ScaledPixels(0.0),
+                y: ScaledPixels(0.0),
+            },
+            size: Size {
+                width: ScaledPixels(64.0),
+                height: ScaledPixels(64.0),
+            },
+        };
+        let outer_rounded_mask = ContentMask::rounded(viewport, Corners::all(ScaledPixels(16.0)));
+        let large_local_mask = ContentMask::new(Bounds {
+            origin: Point {
+                x: ScaledPixels(-64.0),
+                y: ScaledPixels(-64.0),
+            },
+            size: Size {
+                width: ScaledPixels(192.0),
+                height: ScaledPixels(192.0),
+            },
+        });
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        scene.insert_primitive(Quad {
+            content_mask: outer_rounded_mask,
+            transformation: rotation_around(32.0, 32.0, std::f32::consts::FRAC_PI_4),
+            local_content_mask: large_local_mask,
+            ..solid_quad(-16.0, -16.0, 96.0, 96.0, gpui::red())
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        assert_pixel(&image, 0, 0, BLUE);
+        assert_pixel(&image, 63, 0, BLUE);
+        assert_pixel(&image, 0, 63, BLUE);
+        assert_pixel(&image, 63, 63, BLUE);
+        assert_pixel(&image, 3, 3, BLUE);
+
+        assert_pixel(&image, 32, 32, RED);
+        assert_pixel(&image, 32, 1, RED);
+        assert_pixel(&image, 1, 32, RED);
+        assert_pixel(&image, 62, 32, RED);
+        assert_pixel(&image, 32, 62, RED);
+        assert_pixel(&image, 6, 6, RED);
+
+        // Pixel (4, 4) has center (4.5, 4.5), distance ~= 16.26 from the top-left corner circle
+        // center (16, 16), so sdf ~= +0.26 and alpha ~= 0.24.
+        let edge = image.get_pixel(4, 4).0;
+        assert!(
+            edge[0] > 20 && edge[0] < 240 && edge[2] > 20 && edge[2] < 240,
+            "expected anti-aliased blend at outer rounded corner edge (4, 4), got {edge:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn headless_renderer_keeps_transformed_images_within_their_tile() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let atlas = renderer.sprite_atlas();

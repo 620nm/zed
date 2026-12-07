@@ -939,15 +939,15 @@ pub struct ElementTransformation {
     /// the elements, such as with a scale of zero.
     window_to_local: Option<TransformationMatrix>,
     /// The part of the window that the content masks outside the transformation leave
-    /// visible.
-    window_clip: Bounds<Pixels>,
+    /// visible, including any rounded corners.
+    window_clip: ContentMask<Pixels>,
 }
 
 impl ElementTransformation {
     /// Where `position`, in window coordinates, lies in the coordinates the elements were
     /// laid out in, or `None` when the content masks outside the transformation hide it.
     pub fn window_to_local(&self, position: Point<Pixels>) -> Option<Point<Pixels>> {
-        if !self.window_clip.contains(&position) {
+        if !self.window_clip.contains(position) {
             return None;
         }
         Some(self.window_to_local?.apply(position))
@@ -5328,14 +5328,14 @@ impl Window {
             return f(self);
         };
 
-        let window_clip = self.window_content_mask().bounds;
+        let window_clip = self.window_content_mask();
         let local_to_window = match &self.element_transformation {
             Some(parent) => parent.local_to_window.compose(transformation),
             None => transformation,
         };
         let window_to_local = local_to_window.inverse();
         let local_mask = window_to_local
-            .map(|window_to_local| transform_bounds(&window_to_local, window_clip))
+            .map(|window_to_local| transform_bounds(&window_to_local, window_clip.bounds))
             .unwrap_or_default();
 
         let previous_transformation = self.element_transformation.replace(ElementTransformation {
@@ -5446,9 +5446,14 @@ impl Window {
     fn window_content_mask(&self) -> ContentMask<Pixels> {
         let content_mask = self.content_mask();
         match &self.element_transformation {
-            Some(transformation) => ContentMask::new(transformation.window_clip.intersect(
-                &transform_bounds(&transformation.local_to_window, content_mask.bounds),
-            )),
+            Some(transformation) => {
+                transformation
+                    .window_clip
+                    .intersect(&ContentMask::new(transform_bounds(
+                        &transformation.local_to_window,
+                        content_mask.bounds,
+                    )))
+            }
             None => content_mask,
         }
     }
@@ -12884,6 +12889,159 @@ mod tests {
                     scaled_bounds(0., 0., 100., 20., window)
                 );
                 assert!(quad.content_mask.bounds.size.height.0 > 20. * window.scale_factor());
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn rotated_rounded_content_mask_clips_hitbox_and_primitives(cx: &mut TestAppContext) {
+        // A 100x100 rounded clip at (50, 50) with 24px corners turned an eighth around its center
+        // (100, 100) puts its unrounded diamond tips at (100, 29.29) and (170.71, 100), while its
+        // rounded corner arcs reach only to (100, 39.23) and (160.77, 100).
+        draw_transformed(
+            cx,
+            || {
+                div()
+                    .absolute()
+                    .left(px(50.))
+                    .top(px(50.))
+                    .size(px(100.))
+                    .rounded(px(24.))
+                    .overflow_hidden()
+                    .transform(Transformation::rotate(radians(std::f32::consts::FRAC_PI_4)))
+                    .child(
+                        div()
+                            .id("clipped-child")
+                            .size(px(100.))
+                            .bg(crate::red())
+                            .on_click(|_, _, _| {}),
+                    )
+                    .into_any_element()
+            },
+            |window, _| {
+                let quad = window.rendered_frame.scene.quads[0];
+                assert_eq!(
+                    quad.local_content_mask.bounds,
+                    scaled_bounds(50., 50., 100., 100., window)
+                );
+                assert_eq!(
+                    quad.local_content_mask.corner_radii,
+                    Corners::all(ScaledPixels(24. * window.scale_factor()))
+                );
+
+                let hitbox = transformed_hitbox(window);
+                // Center and points inside the rotated rounded corners hit.
+                assert!(hitbox.is_hovered_at(point(px(100.), px(100.)), window));
+                assert!(hitbox.is_hovered_at(point(px(100.), px(44.)), window));
+                assert!(hitbox.is_hovered_at(point(px(156.), px(100.)), window));
+                // Points inside the rotated rectangular bounds but outside the rounded corners
+                // still lie within the raw bounds yet miss the rounded clip hit test.
+                assert!(hitbox.contains(&point(px(100.), px(34.))));
+                assert!(!hitbox.is_hovered_at(point(px(100.), px(34.)), window));
+                assert!(hitbox.contains(&point(px(166.), px(100.))));
+                assert!(!hitbox.is_hovered_at(point(px(166.), px(100.)), window));
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn transformed_element_preserves_outer_rounded_content_mask(cx: &mut TestAppContext) {
+        // A 160x160 child centered on (50, 50) and rotated 45 degrees covers the entire 100x100
+        // parent, so the parent's 24px window-space rounded corners must clip both primitives and
+        // hit-testing.
+        draw_transformed(
+            cx,
+            || {
+                div()
+                    .relative()
+                    .size(px(100.))
+                    .rounded(px(24.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("rotated-child")
+                            .absolute()
+                            .left(px(-30.))
+                            .top(px(-30.))
+                            .size(px(160.))
+                            .bg(crate::red())
+                            .on_click(|_, _, _| {})
+                            .transform(Transformation::rotate(radians(
+                                std::f32::consts::FRAC_PI_4,
+                            ))),
+                    )
+                    .into_any_element()
+            },
+            |window, _| {
+                let quad = window.rendered_frame.scene.quads[0];
+                assert_eq!(
+                    quad.content_mask.bounds,
+                    scaled_bounds(0., 0., 100., 100., window)
+                );
+                assert_eq!(
+                    quad.content_mask.corner_radii,
+                    Corners::all(ScaledPixels(24. * window.scale_factor()))
+                );
+
+                let hitbox = transformed_hitbox(window);
+                assert!(hitbox.is_hovered_at(point(px(12.), px(12.)), window));
+                assert!(hitbox.contains(&point(px(12.), px(12.))));
+                assert!(!hitbox.is_hovered_at(point(px(4.), px(4.)), window));
+                assert!(!hitbox.contains(&point(px(4.), px(4.))));
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn nested_transform_under_outer_rounded_mask_preserves_inner_clip(cx: &mut TestAppContext) {
+        // Outer 100x100 rounded clip -> transform T1 (translate +10, 0) -> inner 40x100 clip
+        // at local x=[0, 40] (window x=[10, 50]) -> nested transform T2 (translate +5, 0) -> child.
+        // The nested child's window_clip must still respect the inner clip's right edge at x=50
+        // instead of expanding back to the outer 100x100 rounded clip.
+        draw_transformed(
+            cx,
+            || {
+                div()
+                    .relative()
+                    .size(px(100.))
+                    .rounded(px(16.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .size(px(100.))
+                            .transform(Transformation::translate(point(px(10.), px(0.))))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(px(40.))
+                                    .h(px(100.))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .id("nested-child")
+                                            .size(px(80.))
+                                            .bg(crate::red())
+                                            .on_click(|_, _, _| {})
+                                            .transform(Transformation::translate(point(
+                                                px(5.),
+                                                px(0.),
+                                            ))),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            },
+            |window, _| {
+                let quad = window.rendered_frame.scene.quads[0];
+                assert_eq!(
+                    quad.content_mask.bounds,
+                    scaled_bounds(10., 0., 40., 100., window)
+                );
+
+                let hitbox = transformed_hitbox(window);
+                assert!(hitbox.is_hovered_at(point(px(30.), px(50.)), window));
+                assert!(!hitbox.is_hovered_at(point(px(60.), px(50.)), window));
             },
         );
     }
