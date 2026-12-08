@@ -196,7 +196,31 @@ fn set_ime_cursor_rectangle_after_done(
 
 /// Pacing for retry ticks: a fixed 60Hz interval. Retries only occur for throttled or
 /// failed-present frames, so matching the output's actual refresh rate wouldn't be observable.
-const FRAME_RETRY_INTERVAL: Duration = Duration::from_micros(16_667);
+pub(crate) const FRAME_RETRY_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// Pacing for retrying a frame the renderer keeps failing to render: the interval doubles
+/// with each consecutive failure, to about a second, so that a failure that persists (the
+/// GPU staying out of memory, say) does not redraw the window at the full frame rate.
+pub(crate) fn failed_frame_retry_interval(consecutive_failures: u32) -> Duration {
+    FRAME_RETRY_INTERVAL * (1 << consecutive_failures.saturating_sub(1).min(6))
+}
+
+#[cfg(test)]
+mod failed_frame_retry_interval_tests {
+    use super::{FRAME_RETRY_INTERVAL, failed_frame_retry_interval};
+
+    #[test]
+    fn interval_doubles_per_failure_up_to_a_limit() {
+        assert_eq!(failed_frame_retry_interval(0), FRAME_RETRY_INTERVAL);
+        assert_eq!(failed_frame_retry_interval(1), FRAME_RETRY_INTERVAL);
+        assert_eq!(failed_frame_retry_interval(2), FRAME_RETRY_INTERVAL * 2);
+        assert_eq!(failed_frame_retry_interval(7), FRAME_RETRY_INTERVAL * 64);
+        assert_eq!(
+            failed_frame_retry_interval(u32::MAX),
+            FRAME_RETRY_INTERVAL * 64
+        );
+    }
+}
 
 pub(crate) fn take_startup_activation_token_from_environment() -> Option<String> {
     let token = std::env::var(XDG_ACTIVATION_TOKEN_ENV_VAR)
@@ -635,13 +659,13 @@ impl WaylandClientStatePtr {
     /// Queue a retry tick for `surface_id` one refresh interval from now. An immediate
     /// retry would spin against the frame-rate throttle that deferred the draw in the
     /// first place.
-    pub fn schedule_frame_retry(&self, surface_id: &ObjectId) {
+    pub fn schedule_frame_retry(&self, surface_id: &ObjectId, interval: Duration) {
         let client = self.get_client();
         let state = client.borrow();
         let surface_id = surface_id.clone();
         let this = self.clone();
         if let Err(err) = state.loop_handle.insert_source(
-            Timer::from_duration(FRAME_RETRY_INTERVAL),
+            Timer::from_duration(interval),
             move |deadline, _, _| {
                 let Some(client) = this.0.upgrade() else {
                     return TimeoutAction::Drop;

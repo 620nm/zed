@@ -32,7 +32,11 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
-use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
+use crate::linux::wayland::{
+    client::{FRAME_RETRY_INTERVAL, failed_frame_retry_interval},
+    display::WaylandDisplay,
+    serial::SerialKind,
+};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
@@ -139,6 +143,7 @@ pub struct WaylandWindowState {
     hovered: bool,
     redraw_requested: bool,
     presentation: PresentationState,
+    consecutive_failed_presentations: u32,
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
@@ -646,6 +651,7 @@ impl WaylandWindowState {
             hovered: false,
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
+            consecutive_failed_presentations: 0,
             pending_frame_callback: None,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
@@ -987,11 +993,15 @@ impl WaylandWindowStatePtr {
         }
 
         if state.presentation.requires_presentation() {
-            // Before the first present, or when throttling skipped draw, a
-            // callback may never arrive. Otherwise let the compositor pace
-            // retries so an occluded window does not keep polling.
+            // Before the first present, when throttling skipped draw, or when
+            // the renderer could not render the frame, a callback may never
+            // arrive. Otherwise let the compositor pace retries so an occluded
+            // window does not keep polling.
+            let renderer_failed =
+                frame_loop == FrameLoop::PresentationFailed && state.redraw_requested;
             if frame_loop == FrameLoop::PresentationFailed
                 && state.presentation == PresentationState::RetryAfterPresent
+                && !renderer_failed
             {
                 if state.pending_frame_callback.is_none() {
                     let callback = state.surface.frame(&state.globals.qh, state.surface.id());
@@ -1002,11 +1012,16 @@ impl WaylandWindowStatePtr {
                 return;
             }
 
+            let interval = if renderer_failed {
+                failed_frame_retry_interval(state.consecutive_failed_presentations)
+            } else {
+                FRAME_RETRY_INTERVAL
+            };
             self.frame_loop.set(FrameLoop::RetryScheduled);
             let surface_id = state.surface.id();
             let client = state.client.clone();
             drop(state);
-            client.schedule_frame_retry(&surface_id);
+            client.schedule_frame_retry(&surface_id, interval);
             return;
         }
 
@@ -1015,7 +1030,7 @@ impl WaylandWindowStatePtr {
             let surface_id = state.surface.id();
             let client = state.client.clone();
             drop(state);
-            client.schedule_frame_retry(&surface_id);
+            client.schedule_frame_retry(&surface_id, FRAME_RETRY_INTERVAL);
             return;
         }
 
@@ -2101,9 +2116,12 @@ impl PlatformWindow for WaylandWindow {
         }
         if renderer.draw(scene) {
             state.presentation = PresentationState::Presented;
+            state.consecutive_failed_presentations = 0;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {
             state.presentation = state.presentation.failed();
+            state.consecutive_failed_presentations =
+                state.consecutive_failed_presentations.saturating_add(1);
             self.0.frame_loop.set(FrameLoop::PresentationFailed);
         }
 

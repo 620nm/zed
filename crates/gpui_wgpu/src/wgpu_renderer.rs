@@ -265,6 +265,7 @@ pub struct WgpuRenderer {
     max_texture_size: u32,
     is_bgr: bool,
     failed_frame_count: u32,
+    frame_failure_logged: bool,
     device_errors: Arc<DeviceErrorState>,
     observed_error_generation: u64,
     last_surface_error: Option<String>,
@@ -518,6 +519,7 @@ impl WgpuRenderer {
             max_texture_size,
             is_bgr: false,
             failed_frame_count: 0,
+            frame_failure_logged: false,
             device_errors: Arc::clone(context.errors()),
             observed_error_generation: 0,
             last_surface_error: None,
@@ -1166,9 +1168,17 @@ impl WgpuRenderer {
         if let Err(error) =
             core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
         {
-            log::error!("{error:#}");
+            // The platform retries this frame until it succeeds, so the failure
+            // is reported once rather than on every attempt.
+            if !std::mem::replace(&mut self.frame_failure_logged, true) {
+                log::error!("{error:#}");
+            }
+            // Nothing is presented, so a compositor that only signals frames
+            // for new content will not prompt the retry.
+            self.needs_redraw = true;
             return false;
         }
+        self.frame_failure_logged = false;
 
         core.resources.queue.present(frame);
         #[cfg(not(target_family = "wasm"))]
@@ -2203,8 +2213,8 @@ impl WgpuRenderer {
         self.device_errors.device_lost()
     }
 
-    /// Returns true if a redraw is needed because GPU state was cleared.
-    /// Calling this method clears the flag.
+    /// Returns true if a redraw is needed because GPU state was cleared or a
+    /// frame could not be rendered. Calling this method clears the flag.
     pub fn needs_redraw(&mut self) -> bool {
         std::mem::take(&mut self.needs_redraw)
     }
