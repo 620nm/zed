@@ -7,25 +7,25 @@ use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
-    Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
-    BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
-    Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
-    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
-    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, PhysicalKey, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    Action, Anchor, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext,
+    Arena, Asset, AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace,
+    Background, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode,
+    CursorStyle, Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree,
+    DisplayId, Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global,
+    GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero,
+    KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
+    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, PhysicalKey, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -59,7 +59,7 @@ use std::{
     hash::{Hash, Hasher},
     marker::PhantomData,
     mem,
-    ops::{Add, Div, Range, Sub},
+    ops::{Add, Range, Sub},
     rc::Rc,
     sync::{
         Arc, Weak,
@@ -2883,86 +2883,248 @@ where
     P: Ord
         + Add<P, Output = P>
         + Sub<Output = P>
-        + Div<f32, Output = P>
         + Copy
         + Debug
         + Default
-        + PartialEq,
+        + PartialEq
+        + From<f32>
+        + Into<f64>,
 {
     /// Intersect the content mask with the given content mask.
     ///
-    /// Nested masks approximate the intersection as one rounded rectangle, preserving only rounded
-    /// corners coincident with the intersected bounds.
+    /// The intersection of two rounded rectangles is generally not a rounded rectangle, so the
+    /// result approximates it conservatively: it never contains a point that either mask
+    /// excludes, but it may exclude some points that both masks contain.
+    ///
+    /// - The bounds are the intersection of both masks' bounds.
+    /// - Each corner gets the smallest radius whose arc stays inside the arc of every input
+    ///   corner it falls within. This is exact when the corner coincides with an input corner.
+    ///   Otherwise the sliver between the two arcs is clipped. For example, a corner inset by
+    ///   `d` from one edge of a mask with radius `r > d` gets radius `r - d`, tangent to the
+    ///   input's arc.
+    /// - A radius can't exceed half of the shorter side. When a corner requires more, the longer
+    ///   side is shortened at that corner until a radius of half the shorter side stays inside the
+    ///   input's arc. If the shorter side would then stop being the shorter one, the corners are
+    ///   instead made square and pulled in along the longer side until they lie inside the
+    ///   inputs' arcs.
+    ///
+    /// Masks without rounded corners intersect as plain rectangles.
     pub fn intersect(&self, other: &Self) -> Self {
         let bounds = self.bounds.intersect(&other.bounds);
-        if bounds.is_empty() {
+        if bounds.is_empty()
+            || (self.corner_radii == Corners::default() && other.corner_radii == Corners::default())
+        {
             return ContentMask {
                 bounds,
                 corner_radii: Corners::default(),
             };
         }
 
-        // Compare the input edges directly rather than re-deriving them from
-        // `bounds` so floating-point subtraction/addition does not drop a surviving corner.
-        let self_left = self.bounds.left() >= other.bounds.left();
-        let self_right = self.bounds.right() <= other.bounds.right();
-        let self_top = self.bounds.top() >= other.bounds.top();
-        let self_bottom = self.bounds.bottom() <= other.bounds.bottom();
-
-        let other_left = other.bounds.left() >= self.bounds.left();
-        let other_right = other.bounds.right() <= self.bounds.right();
-        let other_top = other.bounds.top() >= self.bounds.top();
-        let other_bottom = other.bounds.bottom() <= self.bounds.bottom();
-
-        let zero = P::default();
-        let corner_radius =
-            |self_matches: bool, self_radius: P, other_matches: bool, other_radius: P| {
-                let self_radius = if self_matches {
-                    cmp::max(self_radius, zero)
-                } else {
-                    zero
-                };
-                let other_radius = if other_matches {
-                    cmp::max(other_radius, zero)
-                } else {
-                    zero
-                };
-                cmp::max(self_radius, other_radius)
+        let inputs = [ResolvedMask::new(self), ResolvedMask::new(other)];
+        let intersection = ResolvedMask::intersection(&inputs);
+        let max_radius = intersection.max_radius();
+        let corner_radii = intersection.required_radii(&inputs);
+        if corner_radii.top_left <= max_radius
+            && corner_radii.top_right <= max_radius
+            && corner_radii.bottom_right <= max_radius
+            && corner_radii.bottom_left <= max_radius
+        {
+            return ContentMask {
+                bounds,
+                corner_radii: corner_radii.map(|radius| P::from(*radius)),
             };
-
-        let corner_radii = Corners {
-            top_left: corner_radius(
-                self_left && self_top,
-                self.corner_radii.top_left,
-                other_left && other_top,
-                other.corner_radii.top_left,
-            ),
-            top_right: corner_radius(
-                self_right && self_top,
-                self.corner_radii.top_right,
-                other_right && other_top,
-                other.corner_radii.top_right,
-            ),
-            bottom_right: corner_radius(
-                self_right && self_bottom,
-                self.corner_radii.bottom_right,
-                other_right && other_bottom,
-                other.corner_radii.bottom_right,
-            ),
-            bottom_left: corner_radius(
-                self_left && self_bottom,
-                self.corner_radii.bottom_left,
-                other_left && other_bottom,
-                other.corner_radii.bottom_left,
-            ),
         }
-        .clamp_radii_for_quad_size(bounds.size);
 
-        ContentMask {
-            bounds,
-            corner_radii,
+        let shorten_width = intersection.width() >= intersection.height();
+        let shortened = intersection.shorten_to_fit(&inputs, max_radius, shorten_width);
+        // `shorten_to_fit` makes every corner require at most `max_radius`, which still fits as
+        // long as the shortened side didn't become the shorter one. `min` absorbs rounding error.
+        if shortened.max_radius() >= max_radius {
+            let corner_radii = shortened
+                .required_radii(&inputs)
+                .map(|radius| radius.min(max_radius));
+            return shortened.to_content_mask(corner_radii);
+        }
+
+        intersection
+            .shorten_to_fit(&inputs, 0., shorten_width)
+            .to_content_mask(Corners::default())
+    }
+}
+
+/// A content mask's geometry in `f32`, with corner radii resolved the way the renderer and
+/// [`ContentMask::contains`] resolve them: negative radii are square, and radii larger than half
+/// of the shorter side are clamped to it.
+#[derive(Clone, Copy)]
+struct ResolvedMask {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    corner_radii: Corners<f32>,
+}
+
+const MASK_CORNERS: [Anchor; 4] = [
+    Anchor::TopLeft,
+    Anchor::TopRight,
+    Anchor::BottomRight,
+    Anchor::BottomLeft,
+];
+
+impl ResolvedMask {
+    fn new<P>(mask: &ContentMask<P>) -> Self
+    where
+        P: Ord + Add<P, Output = P> + Copy + Debug + Default + PartialEq + Into<f64>,
+    {
+        let to_f32 = |value: P| -> f32 { value.into() as f32 };
+        let mut resolved = Self {
+            left: to_f32(mask.bounds.left()),
+            top: to_f32(mask.bounds.top()),
+            right: to_f32(mask.bounds.right()),
+            bottom: to_f32(mask.bounds.bottom()),
+            corner_radii: Corners::default(),
+        };
+        let max_radius = resolved.max_radius();
+        resolved.corner_radii = mask
+            .corner_radii
+            .map(|radius| to_f32(*radius).clamp(0., max_radius));
+        resolved
+    }
+
+    /// The rectangular intersection of `inputs`, taken from their edges rather than from
+    /// `Bounds::intersect` so that coincident edges compare exactly equal.
+    fn intersection([first, second]: &[Self; 2]) -> Self {
+        Self {
+            left: first.left.max(second.left),
+            top: first.top.max(second.top),
+            right: first.right.min(second.right),
+            bottom: first.bottom.min(second.bottom),
+            corner_radii: Corners::default(),
         }
     }
+
+    fn width(&self) -> f32 {
+        self.right - self.left
+    }
+
+    fn height(&self) -> f32 {
+        self.bottom - self.top
+    }
+
+    fn max_radius(&self) -> f32 {
+        (self.width().min(self.height()) / 2.).max(0.)
+    }
+
+    /// Distances from this mask's `corner` to the same corner of `outer`, along each axis.
+    fn corner_insets(&self, outer: &Self, corner: Anchor) -> Point<f32> {
+        let is_right = matches!(corner, Anchor::TopRight | Anchor::BottomRight);
+        let is_bottom = matches!(corner, Anchor::BottomRight | Anchor::BottomLeft);
+        let horizontal = if is_right {
+            outer.right - self.right
+        } else {
+            self.left - outer.left
+        };
+        let vertical = if is_bottom {
+            outer.bottom - self.bottom
+        } else {
+            self.top - outer.top
+        };
+        point(horizontal.max(0.), vertical.max(0.))
+    }
+
+    /// The smallest radius for each corner of this mask that keeps it inside every input.
+    ///
+    /// Only an input's same-side corner can constrain a corner: if any point of this mask lies in
+    /// the square spanned by an input's top-right arc, so does this mask's top-right corner, and
+    /// that corner is the point of this mask farthest from the arc's center.
+    fn required_radii(&self, inputs: &[Self; 2]) -> Corners<f32> {
+        let required_radius = |corner| {
+            inputs.iter().fold(0., |radius: f32, input| {
+                radius.max(required_corner_radius(
+                    input.corner_radii.corner(corner),
+                    self.corner_insets(input, corner),
+                ))
+            })
+        };
+        Corners {
+            top_left: required_radius(Anchor::TopLeft),
+            top_right: required_radius(Anchor::TopRight),
+            bottom_right: required_radius(Anchor::BottomRight),
+            bottom_left: required_radius(Anchor::BottomLeft),
+        }
+    }
+
+    /// Moves this mask's left and right edges inward (or its top and bottom edges, when
+    /// `shorten_width` is false) until no corner requires a radius greater than `radius`.
+    fn shorten_to_fit(&self, inputs: &[Self; 2], radius: f32, shorten_width: bool) -> Self {
+        let mut shortened = *self;
+        for corner in MASK_CORNERS {
+            for input in inputs {
+                let input_radius = input.corner_radii.corner(corner);
+                let insets = self.corner_insets(input, corner);
+                if shorten_width {
+                    let inset = corner_inset_for_radius(input_radius, insets.y, radius);
+                    if matches!(corner, Anchor::TopRight | Anchor::BottomRight) {
+                        shortened.right = shortened.right.min(input.right - inset);
+                    } else {
+                        shortened.left = shortened.left.max(input.left + inset);
+                    }
+                } else {
+                    let inset = corner_inset_for_radius(input_radius, insets.x, radius);
+                    if matches!(corner, Anchor::BottomRight | Anchor::BottomLeft) {
+                        shortened.bottom = shortened.bottom.min(input.bottom - inset);
+                    } else {
+                        shortened.top = shortened.top.max(input.top + inset);
+                    }
+                }
+            }
+        }
+        shortened
+    }
+
+    fn to_content_mask<P>(&self, corner_radii: Corners<f32>) -> ContentMask<P>
+    where
+        P: Ord + Sub<Output = P> + Copy + Debug + Default + PartialEq + From<f32>,
+    {
+        let bounds = Bounds::from_corners(
+            point(P::from(self.left), P::from(self.top)),
+            point(
+                P::from(self.right.max(self.left)),
+                P::from(self.bottom.max(self.top)),
+            ),
+        );
+        if bounds.is_empty() {
+            return ContentMask::new(bounds);
+        }
+        ContentMask {
+            bounds,
+            corner_radii: corner_radii.map(|radius| P::from(*radius)),
+        }
+    }
+}
+
+/// The smallest radius for a corner inset by `insets` from the same corner of a mask with
+/// `outer_radius`, such that the corner stays inside the outer arc. That is the radius of the
+/// circle tangent to both inset edges and internally tangent to the outer arc, or 0 when the
+/// corner already lies inside the outer arc.
+fn required_corner_radius(outer_radius: f32, insets: Point<f32>) -> f32 {
+    if insets.x >= outer_radius || insets.y >= outer_radius {
+        return 0.;
+    }
+    (outer_radius - insets.x - insets.y - (2. * insets.x * insets.y).sqrt()).max(0.)
+}
+
+/// The smallest inset along one axis for which [`required_corner_radius`] is at most `radius`,
+/// given the inset `cross_inset` along the other axis.
+fn corner_inset_for_radius(outer_radius: f32, cross_inset: f32, radius: f32) -> f32 {
+    let excess = outer_radius - radius;
+    if cross_inset >= excess {
+        return 0.;
+    }
+    // Solves `outer_radius - inset - cross_inset - sqrt(2 * inset * cross_inset) = radius`, a
+    // quadratic in `sqrt(inset)`.
+    let root = ((4. * excess - 2. * cross_inset).sqrt() - (2. * cross_inset).sqrt()) / 2.;
+    root * root
 }
 
 impl ContentMask<Pixels> {
@@ -11742,14 +11904,20 @@ mod tests {
         );
         assert_eq!(clipped_by.intersect(&inner), clipped);
 
-        // Surviving radii clamp to half the intersected shortest side.
+        // A coincident corner whose radius exceeds half the shorter side shortens the longer
+        // side until half the shorter side fits inside the input's arc.
         let narrow = ContentMask::new(Bounds::new(
             point(px(40.), px(20.)),
             size(px(100.), px(10.)),
         ));
         let narrow_clipped = inner.intersect(&narrow);
-        assert_eq!(narrow_clipped.corner_radii.top_right, px(5.));
+        assert_eq!(narrow_clipped.bounds.origin, point(px(40.), px(20.)));
+        assert_pixels_approx_eq(narrow_clipped.bounds.size.width, px(73.));
+        assert_eq!(narrow_clipped.bounds.size.height, px(10.));
+        assert_pixels_approx_eq(narrow_clipped.corner_radii.top_right, px(5.));
         assert_eq!(narrow_clipped.corner_radii.top_left, px(0.));
+        assert_eq!(narrow_clipped.corner_radii.bottom_right, px(0.));
+        assert_eq!(narrow_clipped.corner_radii.bottom_left, px(0.));
 
         // Overlapping rounded masks sharing a corner keep the tighter (larger) radius.
         let shared_bounds = Bounds::new(point(px(10.), px(10.)), size(px(100.), px(100.)));
@@ -11794,10 +11962,146 @@ mod tests {
             size(px(200.0), px(200.0)),
         ));
         let fractional_result = fractional_rounded.intersect(&fractional_clip);
-        assert_eq!(fractional_result.corner_radii.top_left, px(0.));
-        assert_eq!(fractional_result.corner_radii.bottom_left, px(0.));
         assert_eq!(fractional_result.corner_radii.top_right, px(12.));
         assert_eq!(fractional_result.corner_radii.bottom_right, px(12.));
+        // Corners inset from the rounded mask's left edge by less than its radius stay tangent
+        // to its arcs.
+        assert_pixels_approx_eq(fractional_result.corner_radii.top_left, px(1.9));
+        assert_pixels_approx_eq(fractional_result.corner_radii.bottom_left, px(1.9));
+    }
+
+    #[track_caller]
+    fn assert_pixels_approx_eq(actual: Pixels, expected: Pixels) {
+        assert!(
+            (actual - expected).abs() < px(1e-3),
+            "expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn test_content_mask_intersect_rectangular_clip_inside_rounded_corner() {
+        let outer = ContentMask::rounded(
+            Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.))),
+            Corners::all(px(16.)),
+        );
+        let column = ContentMask::new(Bounds::from_corners(
+            point(px(10.), px(0.)),
+            point(px(50.), px(100.)),
+        ));
+        let clipped = outer.intersect(&column);
+        assert_eq!(clipped.bounds, column.bounds);
+        assert_pixels_approx_eq(clipped.corner_radii.top_left, px(6.));
+        assert_pixels_approx_eq(clipped.corner_radii.bottom_left, px(6.));
+        assert_eq!(clipped.corner_radii.top_right, px(0.));
+        assert_eq!(clipped.corner_radii.bottom_right, px(0.));
+        // Outside the outer arc, centered at (16, 16).
+        assert!(!outer.contains(point(px(10.5), px(0.5))));
+        assert!(!clipped.contains(point(px(10.5), px(0.5))));
+    }
+
+    #[test]
+    fn test_content_mask_intersect_stays_within_inputs() {
+        let rect = |left: f32, top: f32, right: f32, bottom: f32| {
+            ContentMask::new(Bounds::from_corners(
+                point(px(left), px(top)),
+                point(px(right), px(bottom)),
+            ))
+        };
+        let rounded = |left: f32, top: f32, right: f32, bottom: f32, radii: Corners<Pixels>| {
+            ContentMask::rounded(
+                Bounds::from_corners(point(px(left), px(top)), point(px(right), px(bottom))),
+                radii,
+            )
+        };
+        let card = rounded(0., 0., 100., 100., Corners::all(px(16.)));
+        let mixed_radii = Corners {
+            top_left: px(10.),
+            top_right: px(24.),
+            bottom_right: px(0.),
+            bottom_left: px(40.),
+        };
+
+        let pairs = [
+            // A rectangular column inside the card, inset from its left edge.
+            (card, rect(10., 0., 50., 100.)),
+            // A strip shorter than twice the radius along a rounded edge.
+            (
+                rounded(20., 20., 120., 100., Corners::all(px(12.))),
+                rect(40., 20., 140., 30.),
+            ),
+            (card, rect(0., 0., 100., 10.)),
+            (card, rect(0., 0., 10., 100.)),
+            (card, rect(0., 3., 100., 25.)),
+            // Nested offsets along one and both axes.
+            (card, rect(5., 0., 100., 100.)),
+            (card, rect(3., 4., 97., 96.)),
+            (card, rect(-10., 2., 50., 60.)),
+            (card, rect(1., 1., 99., 99.)),
+            // Required radii larger than the result.
+            (card, rect(90., 0., 100., 8.)),
+            (card, rect(92., 2., 99., 9.)),
+            (card, rect(85., 1., 99.5, 6.)),
+            (
+                rounded(0., 0., 100., 100., Corners::all(px(50.))),
+                rect(70., 0., 100., 30.),
+            ),
+            (
+                rounded(0., 0., 100., 60., Corners::all(px(9999.))),
+                rect(0., 0., 40., 60.),
+            ),
+            // Two rounded masks.
+            (card, rounded(10., 5., 120., 90., Corners::all(px(8.)))),
+            (card, rounded(4., 4., 96., 96., Corners::all(px(16.)))),
+            (card, rounded(50., -20., 150., 30., mixed_radii)),
+            (
+                rounded(0., 0., 60., 100., mixed_radii),
+                rounded(10., 30., 100., 90., Corners::all(px(30.))),
+            ),
+            // Identical, disjoint and touching masks.
+            (card, card),
+            (
+                rounded(0., 0., 100., 100., mixed_radii),
+                rounded(0., 0., 100., 100., mixed_radii),
+            ),
+            (card, rect(200., 200., 300., 300.)),
+            (card, rect(100., 0., 200., 100.)),
+            // Negative and fractional radii and edges.
+            (card, rounded(-5., -5., 30.25, 40.75, Corners::all(px(-4.)))),
+            (
+                rounded(0.3, 0.6, 100.3, 60.9, Corners::all(px(12.7))),
+                rect(10.1, 0., 210.1, 20.2),
+            ),
+        ];
+
+        for (first, second) in pairs {
+            let intersection = first.intersect(&second);
+            assert_eq!(intersection, second.intersect(&first));
+            for mask in [&intersection, &first, &second] {
+                assert!(mask.bounds.size.width >= px(0.) && mask.bounds.size.height >= px(0.));
+            }
+
+            let bounds = first.bounds.union(&second.bounds);
+            let step = 0.25;
+            let mut y = bounds.top().0 - 1. + step / 2.;
+            while y < bounds.bottom().0 + 1. {
+                let mut x = bounds.left().0 - 1. + step / 2.;
+                while x < bounds.right().0 + 1. {
+                    let position = point(px(x), px(y));
+                    if intersection.contains(position) {
+                        assert!(
+                            first.contains(position) && second.contains(position),
+                            "{intersection:?} contains {position:?}, \
+                             which {first:?} or {second:?} excludes"
+                        );
+                    }
+                    x += step;
+                }
+                y += step;
+            }
+        }
+
+        // Identical masks intersect to themselves.
+        assert_eq!(card.intersect(&card), card);
     }
 
     #[test]
@@ -11967,7 +12271,8 @@ mod tests {
             ))
         );
 
-        // Asymmetric borders subtract the thicker adjacent border width at each corner.
+        // Asymmetric borders subtract the thinner adjacent border width at each corner, so the
+        // circular corner stays inside the border's elliptical inner edge.
         style.border_widths = crate::Edges {
             top: crate::AbsoluteLength::Pixels(px(2.)),
             right: crate::AbsoluteLength::Pixels(px(6.)),
@@ -11979,12 +12284,31 @@ mod tests {
             Some(ContentMask::rounded(
                 Bounds::new(point(px(18.), px(22.)), size(px(86.), px(68.))),
                 Corners {
-                    top_left: px(12.),
-                    top_right: px(14.),
-                    bottom_right: px(10.),
-                    bottom_left: px(10.),
+                    top_left: px(18.),
+                    top_right: px(18.),
+                    bottom_right: px(14.),
+                    bottom_left: px(12.),
                 },
             ))
+        );
+
+        // A border at least as wide as the outer radius makes the inner corner square.
+        style.border_widths = crate::Edges {
+            top: crate::AbsoluteLength::Pixels(px(2.)),
+            right: crate::AbsoluteLength::Pixels(px(2.)),
+            bottom: crate::AbsoluteLength::Pixels(px(2.)),
+            left: crate::AbsoluteLength::Pixels(px(20.)),
+        };
+        assert_eq!(
+            style
+                .overflow_mask(bounds, rem_size)
+                .map(|mask| mask.corner_radii),
+            Some(Corners {
+                top_left: px(0.),
+                top_right: px(18.),
+                bottom_right: px(18.),
+                bottom_left: px(0.),
+            })
         );
 
         // Border thicker than the outer radius produces sharp inner corners (0, not negative).
@@ -13042,6 +13366,101 @@ mod tests {
                 let hitbox = transformed_hitbox(window);
                 assert!(hitbox.is_hovered_at(point(px(30.), px(50.)), window));
                 assert!(!hitbox.is_hovered_at(point(px(60.), px(50.)), window));
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn nested_transform_under_outer_rounded_mask_preserves_parent_corners(cx: &mut TestAppContext) {
+        // The same nesting, with the child moved left so it covers window x=[5, 85] and so
+        // reaches the inner clip's left edge at x=10, which cuts through the outer clip's 16px
+        // corners. The window-space mask must keep those corners rounded (radius 16 - 10 = 6,
+        // tangent to the outer arc) rather than squaring them off at the inner edge.
+        draw_transformed(
+            cx,
+            || {
+                div()
+                    .relative()
+                    .size(px(100.))
+                    .rounded(px(16.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .size(px(100.))
+                            .transform(Transformation::translate(point(px(10.), px(0.))))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(px(40.))
+                                    .h(px(100.))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .id("nested-child")
+                                            .w(px(80.))
+                                            .h(px(100.))
+                                            .bg(crate::red())
+                                            .on_click(|_, _, _| {})
+                                            .transform(Transformation::translate(point(
+                                                px(-5.),
+                                                px(0.),
+                                            ))),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            },
+            |window, _| {
+                let scale_factor = window.scale_factor();
+                let expected_radii = Corners {
+                    top_left: px(6.),
+                    top_right: px(0.),
+                    bottom_right: px(0.),
+                    bottom_left: px(6.),
+                };
+
+                let quad = window.rendered_frame.scene.quads[0];
+                assert_eq!(
+                    quad.content_mask.bounds,
+                    scaled_bounds(10., 0., 40., 100., window)
+                );
+                assert_eq!(
+                    quad.content_mask.corner_radii,
+                    expected_radii.scale(scale_factor)
+                );
+
+                let hitbox = transformed_hitbox(window);
+                let window_clip = hitbox
+                    .transformation
+                    .expect("a transformed hitbox")
+                    .window_clip;
+                assert_eq!(
+                    window_clip.bounds,
+                    Bounds::new(point(px(10.), px(0.)), size(px(40.), px(100.)))
+                );
+                assert_eq!(window_clip.corner_radii, expected_radii);
+
+                // These lie inside the inner clip and the child's bounds, but outside the outer
+                // clip's arcs centered on (16, 16) and (16, 84).
+                for outside_parent_arc in [
+                    point(px(10.), px(0.)),
+                    point(px(10.5), px(0.5)),
+                    point(px(10.), px(100.)),
+                    point(px(10.5), px(99.5)),
+                ] {
+                    assert!(!window_clip.contains(outside_parent_arc));
+                    assert!(!hitbox.contains(&outside_parent_arc));
+                    assert!(!hitbox.is_hovered_at(outside_parent_arc, window));
+                }
+                for inside_parent_arc in [
+                    point(px(12.), px(4.)),
+                    point(px(12.), px(96.)),
+                    point(px(30.), px(1.)),
+                ] {
+                    assert!(window_clip.contains(inside_parent_arc));
+                    assert!(hitbox.is_hovered_at(inside_parent_arc, window));
+                }
             },
         );
     }
